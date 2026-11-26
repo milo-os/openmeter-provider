@@ -258,6 +258,22 @@ func (f *fakeServer) serveSubscriptions(w http.ResponseWriter, r *http.Request) 
 		}
 		var body om.CancelSubscriptionJSONBody
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Timing != nil {
+			if at, err := body.Timing.AsSubscriptionTiming1(); err == nil {
+				// A cancel at a custom time, which OpenMeter only takes on a
+				// billing boundary.
+				if period, ok := f.billingPeriods[sub.Id]; !ok || !at.Equal(period.To) {
+					problem(http.StatusBadRequest, "cancel time must be a billing boundary")
+					return true
+				}
+				f.subscriptionWrites++
+				sub.Status = om.SubscriptionStatusCanceled
+				sub.ActiveTo = &at
+				f.subscriptions[sub.Id] = sub
+				writeJSON(http.StatusOK, sub)
+				return true
+			}
+		}
 		f.endSubscription(&sub, timingIsNextCycle(body.Timing))
 		writeJSON(http.StatusOK, sub)
 

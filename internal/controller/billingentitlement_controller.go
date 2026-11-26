@@ -149,6 +149,10 @@ const (
 //   - offerRef switched on a started contract: the subscription changes
 //     plan at the end of its billing period, so each invoice carries one
 //     price.
+//   - Contract set to stop: the subscription is canceled at the stop in the
+//     contract's last month, and the account subscribed to the Offer it
+//     stops to from then; afterwards it's billed as an account without a
+//     contract (see contract_stop.go).
 type BillingEntitlementReconciler struct {
 	client.Client
 	OpenMeterClient openmeter.Client
@@ -207,8 +211,20 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		return r.cancelForDeletingAccount(ctx, &be, customerKey)
 	}
 
+	// A contract set to stop: canceled at the stop in its last month, then
+	// moved onto the Offer it stops to (see contract_stop.go).
+	if res, done, err := r.reconcileContractStop(ctx, logger, &be, &account, customerKey); done {
+		return res, err
+	}
+	// After the stop, the account is billed as one without a contract.
+	stopped := contractStopped(&be)
+	offerName := be.Spec.OfferRef.Name
+	if stopped {
+		offerName = stoppedOfferName(&be)
+	}
+
 	var offer billingv1alpha1.Offer
-	if err := r.Get(ctx, types.NamespacedName{Name: be.Spec.OfferRef.Name}, &offer); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: offerName}, &offer); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get offer: %w", err)
 		}
@@ -216,7 +232,7 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		// be recreated, and canceling on a missing reference would stop
 		// billing on what may be a transient cache miss.
 		return r.syncWaiting(ctx, &be, conditionReasonOfferNotFound,
-			fmt.Errorf("offer %q not found", be.Spec.OfferRef.Name), 0)
+			fmt.Errorf("offer %q not found", offerName), 0)
 	}
 	if offer.Spec.LaunchStage != billingv1alpha1.OfferLaunchStageGA || len(offer.Spec.ServicePricings) == 0 {
 		// Billing's webhook only admits assignable Offers, and an assignable
@@ -242,7 +258,7 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		PaymentNotReady: !accountCanPay(&account, &be),
 	}
 	contractStarted := false
-	if contract := be.Spec.Contract; contract != nil {
+	if contract := be.Spec.Contract; contract != nil && !stopped {
 		// OpenMeter can't start a subscription in the past, and a scheduled
 		// one can't be deleted cleanly (see nextSubscriptionStep), so a
 		// contract starting later is subscribed on the day it starts. An
@@ -296,7 +312,10 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		return r.openMeterFailed(ctx, &be, fmt.Errorf("ensure subscription: %w", err))
 	}
 
-	if be.Spec.Contract != nil {
+	if err := r.forgetUndoneContractStop(ctx, &be); err != nil {
+		return ctrl.Result{}, err
+	}
+	if be.Spec.Contract != nil && !stopped {
 		if err := r.recordContractState(ctx, &be, state.ChangeAt); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -348,7 +367,7 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	// an amendment waits, which can be until the contract's anniversary,
 	// that's still the previous Offer, and its fees keep ending on time.
 	startsAt, invoiceDay := state.Current.ActiveFrom, 0
-	if be.Spec.Contract != nil {
+	if be.Spec.Contract != nil && !stopped {
 		startsAt = be.Spec.Contract.StartsAt.Time
 		if contractBillsOnInvoiceDay(be.Spec.Contract) {
 			invoiceDay = anchor.Day()
