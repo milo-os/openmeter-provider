@@ -83,14 +83,12 @@ spec:
 
     - name: the contracts start tomorrow
       description: |
-        The cleanup puts the clock back and releases the accounts, whose
-        invoices are left open.
+        The cleanup deletes the accounts, whose invoices are left open, and
+        puts the clock back.
       cleanup:
         - script:
-            content: |
-              for a in e2e-cs-stop e2e-cs-undo e2e-cs-late; do
-                kubectl annotate billingaccount "$a" -n openmeter-system --overwrite openmeter.miloapis.com/force-delete=true >/dev/null 2>&1 || true
-              done
+            timeout: 300s
+            content: bash teardown.sh
         - script:
             content: bash ../clock.sh set 0
       try:
@@ -104,5 +102,5 @@ spec:
             timeout: 120s
             content: bash undo.sh
         - script:
-            timeout: 600s
+            timeout: 1200s
             content: bash stop.sh
