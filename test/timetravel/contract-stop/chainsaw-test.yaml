@@ -28,6 +28,13 @@ spec:
   namespace: openmeter-system
   steps:
     - name: start the OpenMeter query pod
+      description: |
+        Its cleanup runs last, so it puts the clock back: back at the real
+        time, the contract's subscription would still look active and
+        OpenMeter wouldn't archive its features as the Offers and meter go.
+      cleanup:
+        - script:
+            content: bash ../clock.sh set 0
       try:
         - apply:
             file: ../../e2e/contract/query-pod.yaml
@@ -83,14 +90,11 @@ spec:
 
     - name: the contracts start tomorrow
       description: |
-        The cleanup deletes the accounts, whose invoices are left open, and
-        puts the clock back.
+        The cleanup deletes the accounts, whose invoices are left open.
       cleanup:
         - script:
             timeout: 300s
             content: bash teardown.sh
-        - script:
-            content: bash ../clock.sh set 0
       try:
         - script:
             timeout: 180s

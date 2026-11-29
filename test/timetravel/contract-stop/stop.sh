@@ -39,7 +39,7 @@ kubectl get events -n "$NS" --field-selector "involvedObject.name=$(entitlement_
 check_stop() {
   use stop
   got=$(fees_since "$stop")
-  [ "$(echo "$got" | jq -c '[.[] | .name]')" = '["Remote hands"]' ] &&
+  [ "$(echo "$got" | jq -c '[.[] | .fee]')" = '["Remote hands"]' ] &&
     echo "$got" | jq -e --arg stop "$stop" '.[0].to == $stop' >/dev/null
 }
 retry 20 check_stop || fail "stop: its last invoice should have only Remote hands to ${stop}" "$(use stop; fees_since "$stop")"
@@ -47,7 +47,7 @@ retry 20 check_stop || fail "stop: its last invoice should have only Remote hand
 check_undo() {
   use undo
   got=$(fees_since "$stop")
-  [ "$(echo "$got" | jq -c '[.[] | .name] | unique')" = '["Enterprise support","Rack space","Remote hands"]' ]
+  [ "$(echo "$got" | jq -c '[.[] | .fee] | unique')" = '["Enterprise support","Rack space","Remote hands"]' ]
 }
 retry 20 check_undo || fail "undo: should carry on billing every fee" "$(use undo; fees_since "$stop")"
 
