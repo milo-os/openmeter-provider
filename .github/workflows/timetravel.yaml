@@ -1,0 +1,131 @@
+name: Time-travel suites
+
+# Runs the test/timetravel chainsaw suites, which move OpenMeter's and the
+# provider's clock through a contract's months, on a kind cluster. They need
+# OpenMeter rebuilt with the clock (test/timetravel/openmeter/build.sh); the
+# image is cached between runs while the chart version and the patch stay
+# the same. Too slow to run on every pull request, so only changes to the
+# suites or the contract and subscription code run them, and anyone can run
+# them by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Suite in test/timetravel to run (e.g. contract, contract-stop), or empty for all'
+        required: false
+        default: ''
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/timetravel.yaml
+      - test/timetravel/**
+      - config/dependencies/openmeter/**
+      - internal/openmeter/subscription*.go
+      - internal/openmeter/contract*.go
+      - internal/controller/billingentitlement*.go
+      - internal/controller/contract*.go
+
+permissions:
+  contents: read
+
+env:
+  TASK_X_REMOTE_TASKFILES: 1
+  TASK_ASSUME_YES: 'true'
+  TEST_INFRA_CLUSTER_NAME: test-infra
+  IMAGE_NAME: ghcr.io/milo-os/openmeter-provider
+  IMAGE_TAG: dev
+  # No STRIPE_TEST_API_KEY on purpose: the suites bill through OpenMeter's
+  # Sandbox app with placeholder Stripe IDs, and setup.sh starts the
+  # provider with a placeholder key.
+  OPENMETER_TIMETRAVEL_IMAGE: openmeter-timetravel:local
+  OPENMETER_TIMETRAVEL_TAR: /tmp/openmeter-timetravel.tar
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  timetravel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Install Task CLI
+        run: sh -c "$(curl --location https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v5
+        with:
+          version: 'v1.37.3'
+
+      - name: Install KinD
+        uses: helm/kind-action@v1
+        with:
+          install_only: true
+          version: v0.33.0
+
+      - name: Restore the time-travel OpenMeter image
+        id: openmeter-image
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.OPENMETER_TIMETRAVEL_TAR }}
+          key: openmeter-timetravel-${{ hashFiles('config/dependencies/openmeter/helmrelease.yaml', 'test/timetravel/openmeter/**') }}
+
+      - name: Load the cached image
+        if: steps.openmeter-image.outputs.cache-hit == 'true'
+        run: docker load -i "$OPENMETER_TIMETRAVEL_TAR"
+
+      - name: Set up the kind cluster
+        run: task ci:setup
+
+      - name: Move it onto the time-travel clock
+        # Builds the OpenMeter image only when the cache had none.
+        run: SKIP_OPENMETER_BUILD=1 task timetravel:setup
+
+      - name: Cache the time-travel OpenMeter image
+        if: steps.openmeter-image.outputs.cache-hit != 'true'
+        run: docker save -o "$OPENMETER_TIMETRAVEL_TAR" "$OPENMETER_TIMETRAVEL_IMAGE"
+
+      - name: Save the image to the cache
+        if: steps.openmeter-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.OPENMETER_TIMETRAVEL_TAR }}
+          key: ${{ steps.openmeter-image.outputs.cache-primary-key }}
+
+      - name: Run the time-travel suites
+        run: task timetravel:e2e -- ${{ github.event.inputs.suite }}
+
+      - name: Collect e2e/pipeline diagnostics on failure
+        if: failure()
+        uses: ./.github/actions/e2e-diagnostics
+
+      - name: Collect KinD logs on failure
+        if: failure()
+        run: |
+          set +e
+          docker ps -a
+          kind export logs /tmp/kind-logs --name "$TEST_INFRA_CLUSTER_NAME"
+          true
+
+      - name: Upload debug artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: timetravel-debug-logs
+          path: /tmp/kind-logs/
+          if-no-files-found: ignore
+
+      - name: Clean up the kind cluster
+        if: always()
+        run: task test-infra:cluster-down || true
