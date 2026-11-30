@@ -89,6 +89,14 @@ spec:
                   - status: "True"
 
     - name: create a BillingAccount that can be invoiced
+      description: |
+        Its cleanup runs once the contract's subscription is canceled, and
+        moves the clock on for the Offers and meter to go (clock.sh
+        cleanup).
+      cleanup:
+        - script:
+            timeout: 30s
+            content: bash ../clock.sh cleanup
       try:
         - apply:
             file: ../../e2e/contract/billingaccount.yaml

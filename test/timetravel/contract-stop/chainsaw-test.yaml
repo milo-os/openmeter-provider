@@ -90,7 +90,8 @@ spec:
 
     - name: the contracts start tomorrow
       description: |
-        The cleanup deletes the accounts, whose invoices are left open.
+        The cleanup deletes the accounts, whose invoices are left open, then
+        moves the clock on for the Offers and meter to go (clock.sh cleanup).
       cleanup:
         - script:
             timeout: 300s
