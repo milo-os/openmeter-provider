@@ -77,10 +77,10 @@ sync_and_invoice() {
 # fees_since TIME — the fixed-fee lines of the account's invoices created
 # at or after TIME, as [{fee, name, total, from, to}] sorted by name. A
 # line's name carries its quantity ("Remote hands: 4 hour × $50.00"); fee
-# is the name without it.
+# is the name without it. Usage lines are left out by their full name,
+# which may itself hold a colon ("Network egress: GiB").
 fees_since() {
   account_invoices | trim_time | jq -c --arg since "$1" --argjson usage "$(usage_names "$OFFER")" '
-    [.[] | select(.createdAt >= $since) | .lines[]? | select(.deletedAt == null)
-      | {fee: (.name | sub(": .*$"; "")), name, total: .totals.total, from: .period.from, to: .period.to}
-      | select(.fee | IN($usage[]) | not)] | sort_by(.name)'
+    [.[] | select(.createdAt >= $since) | .lines[]? | select(.deletedAt == null and (.name | IN($usage[]) | not))
+      | {fee: (.name | sub(": .*$"; "")), name, total: .totals.total, from: .period.from, to: .period.to}] | sort_by(.name)'
 }

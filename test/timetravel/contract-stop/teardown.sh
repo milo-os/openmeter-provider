@@ -21,3 +21,11 @@ for c in $ACCOUNTS; do
   kubectl wait billingaccount "$(account_name "$c")" -n "$NS" --for=delete --timeout=120s >/dev/null 2>&1 ||
     echo "WARN: BillingAccount $(account_name "$c") is still being deleted" >&2
 done
+
+# A plan left live (a bridge plan, say) keeps the Offers' features from
+# being archived, so the MeterDefinition can't go: list what is still there.
+left=$(om3 GET "/plans?page%5Bsize%5D=100" 2>/dev/null |
+  jq -c '[.data[]? | select(.deletedAt == null) | {key, version, status, effectiveFrom, effectiveTo}]' 2>/dev/null)
+if [ -n "$left" ] && [ "$left" != "[]" ]; then
+  echo "Plans OpenMeter still has: $left" >&2
+fi
