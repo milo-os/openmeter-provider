@@ -1,0 +1,46 @@
+# The contracts' Offer and the Offer they stop to, published with
+# ../../e2e/offer/publish.sh (billing's operator does not run in e2e).
+#
+#   Rack space          monthly, in advance   $600 a month
+#   Remote hands        monthly, in arrears   $200 a month (4 hour)
+#   Enterprise support  annual, in advance    $1,200 a year
+#
+# The pay-as-you-go Offer bills Network egress usage only.
+apiVersion: billing.miloapis.com/v1alpha1
+kind: Offer
+metadata:
+  name: e2e-cs-offer
+  annotations:
+    kubernetes.io/display-name: "E2E Contract Stop"
+spec:
+  launchStage: Draft
+  chargeTypes:
+    - Recurring
+    - Usage
+  servicePricingRefs:
+    - name: ct-rack
+      namespace: openmeter-system
+      billingTiming: InAdvance
+    - name: ct-hands
+      namespace: openmeter-system
+      quantity: 4
+      billingTiming: InArrears
+    - name: ct-support
+      namespace: openmeter-system
+      billingTiming: InAdvance
+    - name: ct-egress
+      namespace: openmeter-system
+---
+apiVersion: billing.miloapis.com/v1alpha1
+kind: Offer
+metadata:
+  name: e2e-cs-payg
+  annotations:
+    kubernetes.io/display-name: "E2E Pay as you go"
+spec:
+  launchStage: Draft
+  chargeTypes:
+    - Usage
+  servicePricingRefs:
+    - name: ct-egress
+      namespace: openmeter-system

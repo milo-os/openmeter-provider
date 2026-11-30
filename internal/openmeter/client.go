@@ -246,6 +246,10 @@ type Client interface {
 	// item at the next billing cycle, and one found still charging after
 	// EndsAt it removes now. See fee_end.go.
 	EndFees(ctx context.Context, subscriptionID string, fees []FeeEnd, now time.Time) (FeeEndResult, error)
+	// ScheduleContractStop cancels the customer's subscription at a
+	// contract's stop, during the billing period that ends there. See
+	// contract_stop.go.
+	ScheduleContractStop(ctx context.Context, customerKey CustomerKey, stop time.Time) (ContractStopSchedule, error)
 
 	// Usage ingestion (see ingest.go).
 

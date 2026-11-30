@@ -62,6 +62,13 @@ for d in api balance-worker billing-worker notification-service sink-worker; do
 done
 
 echo "Running the provider on the time-travel build and clock..."
+# The provider does not start without a Stripe key file. The suites bill
+# through OpenMeter's Sandbox app, so nothing is sent to Stripe: without a
+# key from dev:install-stripe-app, a placeholder lets the pod start.
+if ! kubectl get secret openmeter-stripe-credentials -n "$ns" >/dev/null 2>&1; then
+  kubectl create secret generic openmeter-stripe-credentials -n "$ns" \
+    --from-literal=apiKey=sk_test_timetravel_placeholder
+fi
 kubectl patch deployment openmeter-provider-manager -n "$ns" --type strategic -p "$(jq -nc --arg image "$provider_image" '
   {spec: {template: {spec: {
     containers: [{name: "manager", image: $image, imagePullPolicy: "Never",

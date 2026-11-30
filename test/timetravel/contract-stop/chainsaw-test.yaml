@@ -1,0 +1,111 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: timetravel-contract-stop
+spec:
+  description: |
+    Contracts that stop at the end of their term (billing's
+    docs/enhancements/contract-renewals.md), over a year in minutes:
+    OpenMeter and the provider run on a clock the suite moves (../setup.sh).
+
+    Three 12-month contracts start tomorrow, each with Rack space (monthly,
+    in advance), Remote hands (monthly, in arrears) and Enterprise support
+    (annual, in advance):
+
+      - stop is set to stop onto a pay-as-you-go Offer. In its last month
+        the subscription is canceled at the stop; at the stop the account
+        moves onto pay-as-you-go, and its last invoice charges only the
+        month in arrears: nothing in advance for after the stop.
+      - undo is set to stop too, then changed back to month to month after
+        its cancel was scheduled: the subscription carries on, and bills
+        a second year in advance.
+      - late is set to stop only after its term has ended, as if the
+        provider had missed the last month: its subscription is canceled
+        then, reported late, and the account moves onto pay-as-you-go.
+
+    Needs a cluster set up with task timetravel:setup, which is for these
+    suites only: afterwards OpenMeter's clock has moved a year on.
+  namespace: openmeter-system
+  steps:
+    - name: start the OpenMeter query pod
+      description: |
+        Its cleanup runs last, so it puts the clock back: back at the real
+        time, the contract's subscription would still look active and
+        OpenMeter wouldn't archive its features as the Offers and meter go.
+      cleanup:
+        - script:
+            content: bash ../clock.sh set 0
+      try:
+        - apply:
+            file: ../../e2e/contract/query-pod.yaml
+        - assert:
+            timeout: 30s
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: openmeter-query-ct
+              status:
+                phase: Running
+
+    - name: publish the contracts' Offer and the one they stop to
+      try:
+        - apply:
+            file: ../../e2e/contract/meter.yaml
+        - apply:
+            file: ../../e2e/contract/servicepricings.yaml
+        - apply:
+            file: offers.yaml
+        - script:
+            timeout: 30s
+            content: |
+              bash ../../e2e/offer/publish.sh e2e-cs-offer
+              bash ../../e2e/offer/publish.sh e2e-cs-payg
+        - assert:
+            timeout: 90s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: Offer
+              metadata:
+                name: e2e-cs-offer
+              status:
+                (conditions[?type == 'OpenMeterPlanSynced']):
+                  - status: "True"
+        - assert:
+            timeout: 90s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: Offer
+              metadata:
+                name: e2e-cs-payg
+              status:
+                (conditions[?type == 'OpenMeterPlanSynced']):
+                  - status: "True"
+
+    - name: three accounts that can be invoiced
+      try:
+        - script:
+            timeout: 180s
+            content: bash setup-accounts.sh
+
+    - name: the contracts start tomorrow
+      description: |
+        The cleanup deletes the accounts, whose invoices are left open, then
+        moves the clock on for the Offers and meter to go (clock.sh cleanup).
+      cleanup:
+        - script:
+            timeout: 300s
+            content: bash teardown.sh
+      try:
+        - script:
+            timeout: 180s
+            content: bash begin.sh
+        - script:
+            timeout: 600s
+            content: bash last-month.sh
+        - script:
+            timeout: 120s
+            content: bash undo.sh
+        - script:
+            timeout: 1200s
+            content: bash stop.sh
