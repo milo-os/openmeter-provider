@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
@@ -223,6 +224,106 @@ func TestBillingEntitlement_ContractStop(t *testing.T) {
 		}
 		if late != 1 {
 			t.Errorf("events = %v, want one ContractStoppedLate", events)
+		}
+	})
+
+	t.Run("a contract stops charging while the Offer it moves onto isn't ready, and moves once it is", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			before *billingv1alpha1.Offer // payg at the stop, nil when it's missing
+			reason string
+		}{
+			{name: "missing", reason: conditionReasonOfferNotFound},
+			{name: "not GA", before: func() *billingv1alpha1.Offer {
+				o := paygOffer()
+				o.Spec.LaunchStage = billingv1alpha1.OfferLaunchStageDraft
+				return o
+			}(), reason: conditionReasonOfferNotAssignable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				objs := []client.Object{stoppingEntitlement(), payingAccount(), cpuOffer()}
+				if tc.before != nil {
+					objs = append(objs, tc.before)
+				}
+				r, base, rec := newEntitlementReconciler(t, objs...)
+				omc := &stopFake{fakeSubscriptionClient: base}
+				r.OpenMeterClient = omc
+				// The provider comes back two days after the stop to find the
+				// contract still charging.
+				now := testStop.Add(48 * time.Hour)
+				r.Now = func() time.Time { return now }
+				canceledAt := now
+				omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusActive, Plan: &om.PlanReference{Key: "test_uid"},
+					Metadata: &om.Metadata{subscriptionMetadataOffer: "test-offer"}}}
+
+				reconcileEntitlement(t, r, testBEName)
+
+				if !slices.Contains(omc.calls, "CancelSubscriptions "+testAccountUID) {
+					t.Fatalf("calls = %v, want the contract canceled on the first reconcile", omc.calls)
+				}
+				if len(omc.ensureCalls) != 0 {
+					t.Fatalf("subscribed %v before payg was ready", omc.ensureCalls)
+				}
+				assertCondition(t, r, metav1.ConditionFalse, tc.reason)
+				if events := stopEvents(rec); !hasEvent(events, EventReasonContractStoppedLate) {
+					t.Errorf("events = %v, want ContractStoppedLate for the late cancel", events)
+				}
+				be, _ := getEntitlement(t, r, testBEName)
+				if _, ok := be.Annotations[ContractStoppedAtAnnotation]; ok {
+					t.Error("recorded as stopped before the account was subscribed")
+				}
+
+				// payg is ready a day later, which wakes the entitlement.
+				omc.calls = nil
+				omc.subs[0].Status = om.SubscriptionStatusInactive
+				omc.subs[0].ActiveTo = &canceledAt
+				now = now.Add(24 * time.Hour)
+				ready := paygOffer()
+				if tc.before == nil {
+					if err := r.Create(context.Background(), ready); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					var current billingv1alpha1.Offer
+					if err := r.Get(context.Background(), types.NamespacedName{Name: "payg"}, &current); err != nil {
+						t.Fatal(err)
+					}
+					current.Spec = ready.Spec
+					if err := r.Update(context.Background(), &current); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if reqs := r.entitlementsForOffer(context.Background(), ready); len(reqs) != 1 || reqs[0].Name != testBEName {
+					t.Fatalf("payg changing enqueues %v, want the stopping entitlement", reqs)
+				}
+				omc.ensureFn = func(d openmeter.DesiredSubscription) (openmeter.SubscriptionState, error) {
+					return openmeter.SubscriptionState{Current: om.Subscription{Id: "sub-2", ActiveFrom: now, Plan: &om.PlanReference{Key: d.PlanKey}}, Changed: true}, nil
+				}
+
+				reconcileEntitlement(t, r, testBEName)
+
+				if slices.Contains(omc.calls, "CancelSubscriptions "+testAccountUID) {
+					t.Errorf("calls = %v, want the ended contract left alone", omc.calls)
+				}
+				if len(omc.ensureCalls) != 1 || omc.ensureCalls[0].PlanKey != "payg_uid" {
+					t.Fatalf("ensure calls = %v, want payg", omc.ensureCalls)
+				}
+				be, _ = getEntitlement(t, r, testBEName)
+				if be.Annotations[ContractStoppedAtAnnotation] != "2027-03-18T00:00:00Z" {
+					t.Errorf("annotations = %v", be.Annotations)
+				}
+				events := stopEvents(rec)
+				if !hasEvent(events, EventReasonContractStopped) {
+					t.Errorf("events = %v, want ContractStopped", events)
+				}
+				// The day between the cancel and payg is the unbilled gap, not
+				// the two days the contract charged for after its stop.
+				for _, e := range events {
+					if strings.Contains(e, EventReasonContractStoppedLate) && !strings.Contains(e, "24h0m0s after the contract's subscription ended") {
+						t.Errorf("late event = %q, want the gap from the cancel", e)
+					}
+				}
+			})
 		}
 	})
 

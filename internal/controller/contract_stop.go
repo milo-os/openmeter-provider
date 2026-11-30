@@ -36,8 +36,10 @@ import (
 //  3. From the stop, the account is subscribed to offerAfterRef, billed on
 //     its invoice day, once it can pay, without waiting for billing to move
 //     offerRef (ContractStoppedAtAnnotation). A subscription found still
-//     charging after the stop is canceled then, and a new one starting
-//     late is reported (EventReasonContractStoppedLate).
+//     charging after the stop is canceled then, before offerAfterRef is
+//     looked at, so a missing or unready Offer doesn't keep the contract
+//     charging; a late cancel and a new subscription starting late are
+//     reported (EventReasonContractStoppedLate).
 //  4. From then on, the entitlement is handled as an account without a
 //     contract: billing moving offerRef to offerAfterRef changes nothing,
 //     and a later change of offerRef is immediate.
@@ -178,9 +180,11 @@ func (r *BillingEntitlementReconciler) scheduleContractStop(
 	return ctrl.Result{RequeueAfter: untilJustAfter(stop, now)}, true, nil
 }
 
-// moveOffStoppedContract subscribes the account to the contract's
-// offerAfterRef once the stop has passed: billed on the account's invoice
-// day, from the stop when it's in time, once the account can pay.
+// moveOffStoppedContract stops the contract's subscription once the stop
+// has passed, whatever the state of the Offer it moves onto, then
+// subscribes the account to the contract's offerAfterRef: billed on the
+// account's invoice day, from the stop when it's in time, once the Offer is
+// GA and the account can pay.
 func (r *BillingEntitlementReconciler) moveOffStoppedContract(
 	ctx context.Context,
 	logger logr.Logger,
@@ -191,26 +195,28 @@ func (r *BillingEntitlementReconciler) moveOffStoppedContract(
 ) (ctrl.Result, error) {
 	offerName := be.Spec.Contract.Term.OfferAfterRef.Name
 	var offer billingv1alpha1.Offer
+	offerFound := true
 	if err := r.Get(ctx, types.NamespacedName{Name: offerName}, &offer); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get offer: %w", err)
 		}
-		return r.syncWaiting(ctx, be, conditionReasonOfferNotFound,
-			fmt.Errorf("the contract stopped at %s, and Offer %q it moves onto was not found", stop.UTC().Format(time.RFC3339), offerName), 0)
+		offerFound = false
 	}
-	if offer.Spec.LaunchStage != billingv1alpha1.OfferLaunchStageGA || len(offer.Spec.ServicePricings) == 0 {
-		return r.syncWaiting(ctx, be, conditionReasonOfferNotAssignable,
-			fmt.Errorf("the contract stopped at %s, and Offer %q it moves onto is not GA with a servicePricings snapshot",
-				stop.UTC().Format(time.RFC3339), offerName), 0)
+	planKey := ""
+	if offerFound {
+		planKey = planKeyForOffer(&offer)
 	}
-	planKey := planKeyForOffer(&offer)
+	onNext := func(sub om.Subscription) bool { return onNextOffer(sub, planKey, offerName) }
 
+	// The contract stops charging first: the Offer it moves onto may be
+	// missing or not ready yet, and waiting on it mustn't bill the contract
+	// past its stop.
 	subs, err := r.OpenMeterClient.ListSubscriptions(ctx, customerKey)
 	if err != nil && !errors.Is(err, openmeter.ErrCustomerNotFound) {
 		return r.openMeterFailed(ctx, be, fmt.Errorf("list subscriptions: %w", err))
 	}
 	canceledLate := false
-	if live := openmeter.LiveSubscription(subs); live != nil && !onPlan(*live, planKey) {
+	if live := openmeter.LiveSubscription(subs); live != nil && !onNext(*live) {
 		// The contract's subscription is still charging: the provider missed
 		// the last month, or the cancel was undone. Stop it now.
 		if err := r.OpenMeterClient.CancelSubscriptions(ctx, customerKey); err != nil {
@@ -222,6 +228,17 @@ func (r *BillingEntitlementReconciler) moveOffStoppedContract(
 			"the contract stopped at %s, but its subscription %s was still charging; it was canceled at %s, "+
 				"and anything charged for after %s needs crediting",
 			stop.UTC().Format(time.RFC3339), live.Id, now.UTC().Format(time.RFC3339), stop.UTC().Format(time.RFC3339)))
+	}
+
+	if !offerFound {
+		return r.syncWaiting(ctx, be, conditionReasonOfferNotFound,
+			fmt.Errorf("the contract stopped at %s and no longer charges, and Offer %q it moves onto was not found",
+				stop.UTC().Format(time.RFC3339), offerName), 0)
+	}
+	if offer.Spec.LaunchStage != billingv1alpha1.OfferLaunchStageGA || len(offer.Spec.ServicePricings) == 0 {
+		return r.syncWaiting(ctx, be, conditionReasonOfferNotAssignable,
+			fmt.Errorf("the contract stopped at %s and no longer charges, and Offer %q it moves onto is not GA with a servicePricings snapshot",
+				stop.UTC().Format(time.RFC3339), offerName), 0)
 	}
 
 	anchor := subscriptionBillingAnchor(account)
@@ -262,12 +279,13 @@ func (r *BillingEntitlementReconciler) moveOffStoppedContract(
 		return r.openMeterFailed(ctx, be, fmt.Errorf("subscribe to the Offer the contract stops to: %w", err))
 	}
 
-	// A gap since the stop is usage nobody billed, unless the contract's
-	// subscription was still charging until just now.
-	if late := state.Current.ActiveFrom.Sub(stop); late > openmeter.ContractStartTolerance && !canceledLate {
+	// A gap between the contract's subscription ending and this one
+	// starting is usage nobody billed.
+	if ended := contractChargedUntil(subs, onNext, stop, now, canceledLate); state.Current.ActiveFrom.Sub(ended) > openmeter.ContractStartTolerance {
 		r.event(be, "Warning", EventReasonContractStoppedLate, fmt.Sprintf(
-			"the contract stopped at %s, and the account's subscription to Offer %q started at %s, %s later; usage in between isn't billed",
-			stop.UTC().Format(time.RFC3339), offer.Name, state.Current.ActiveFrom.UTC().Format(time.RFC3339), late.Round(time.Second)))
+			"the contract stopped at %s, and the account's subscription to Offer %q started at %s, %s after the contract's subscription ended; usage in between isn't billed",
+			stop.UTC().Format(time.RFC3339), offer.Name, state.Current.ActiveFrom.UTC().Format(time.RFC3339),
+			state.Current.ActiveFrom.Sub(ended).Round(time.Second)))
 	}
 	if err := r.setContractStopAnnotations(ctx, be, "", stop.UTC().Format(time.RFC3339)); err != nil {
 		return ctrl.Result{}, err
@@ -285,6 +303,33 @@ func (r *BillingEntitlementReconciler) moveOffStoppedContract(
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: subscriptionResyncAfter}, nil
+}
+
+// onNextOffer reports whether sub is on the Offer a stopped contract moves
+// onto: on its plan (planKey, empty when the Offer is gone) or made for it
+// by name, so a subscription made before the Offer went isn't taken for the
+// contract's.
+func onNextOffer(sub om.Subscription, planKey, offerName string) bool {
+	if planKey != "" && onPlan(sub, planKey) {
+		return true
+	}
+	return sub.Metadata != nil && (*sub.Metadata)[subscriptionMetadataOffer] == offerName
+}
+
+// contractChargedUntil is when the stopped contract's subscription stopped
+// charging: now when it was only just canceled, otherwise the stop or the
+// latest end of a subscription not on the next Offer, if that's later.
+func contractChargedUntil(subs []om.Subscription, onNext func(om.Subscription) bool, stop, now time.Time, canceledNow bool) time.Time {
+	if canceledNow {
+		return now
+	}
+	until := stop
+	for _, s := range subs {
+		if !onNext(s) && s.ActiveTo != nil && s.ActiveTo.After(until) {
+			until = *s.ActiveTo
+		}
+	}
+	return until
 }
 
 // onPlan reports whether a subscription is on planKey, or a bridge of it.
