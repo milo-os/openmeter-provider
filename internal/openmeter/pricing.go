@@ -213,6 +213,18 @@ type UsageToPrice struct {
 // lines, unit conversion included. It needs no backend.
 var usageRater = ratingservice.New(ratingservice.Config{UnitConfigEnabled: true})
 
+type singlePeriodLine struct {
+	*billing.StandardLine
+}
+
+func (l singlePeriodLine) GetProgressivelyBilledServicePeriod() (timeutil.ClosedPeriod, error) {
+	return l.Period, nil
+}
+
+func (l singlePeriodLine) GetPreviouslyBilledAmount() (alpacadecimal.Decimal, error) {
+	return alpacadecimal.Zero, nil
+}
+
 // UsageCost is what usage costs, before taxes and credits.
 type UsageCost struct {
 	// Amount is what is charged: BeforeDiscounts less Discount.
@@ -269,9 +281,8 @@ func PriceUsage(u UsageToPrice) (UsageCost, error) {
 		},
 	}
 
-	result, err := usageRater.GenerateDetailedLines(line,
-		rating.WithMinimumCommitmentIgnored(),
-		rating.WithCreditsMutatorDisabled())
+	result, err := usageRater.GenerateLegacyProgressiveBilledLines(singlePeriodLine{line},
+		rating.WithMinimumCommitmentIgnored())
 	if err != nil {
 		return UsageCost{}, fmt.Errorf("rate usage: %w", err)
 	}
