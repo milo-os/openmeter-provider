@@ -237,16 +237,33 @@ func pricingFromDescription(description *string) string {
 	return name
 }
 
+const (
+	// invoiceQuantityPlaces is how many decimal places a quantity is shown
+	// to on an invoice, as AWS shows usage.
+	invoiceQuantityPlaces = 3
+	// stripeQuantityPlaces is the most decimal places Stripe takes.
+	stripeQuantityPlaces = 12
+)
+
 // quantityAndUnit is the Stripe line's quantity and unit price. OpenMeter's
 // own are used when they multiply out to its amount, to the cent; a fee
 // prorated or folded into one price (a contract's quantity is part of its
 // flat price) becomes one of its amount.
+//
+// The quantity is printed on the invoice, and metered usage converted
+// between units carries twenty-odd decimal places. It's rounded to the
+// fewest places, from three, that still come to the amount and aren't
+// zero.
 func quantityAndUnit(quantity, perUnit *string, amount decimal.Decimal) (string, string) {
 	if quantity != nil && perUnit != nil {
 		q, err1 := decimal.NewFromString(*quantity)
 		u, err2 := decimal.NewFromString(*perUnit)
-		if err1 == nil && err2 == nil && q.IsPositive() && !u.IsNegative() && q.Mul(u).Round(2).Equal(amount) {
-			return q.String(), u.String()
+		if err1 == nil && err2 == nil && q.IsPositive() && !u.IsNegative() {
+			for places := int32(invoiceQuantityPlaces); places <= stripeQuantityPlaces; places++ {
+				if r := q.Round(places); r.IsPositive() && r.Mul(u).Round(2).Equal(amount) {
+					return r.String(), u.String()
+				}
+			}
 		}
 	}
 	return "1", amount.String()
