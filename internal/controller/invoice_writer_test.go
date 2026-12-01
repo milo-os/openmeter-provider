@@ -373,6 +373,19 @@ func TestQuantityAndUnit(t *testing.T) {
 		// A prorated fee: OpenMeter's quantity and price don't make its amount.
 		{strp("1"), strp("1000"), "430.11", "1", "430.11"},
 		{nil, nil, "12.34", "1", "12.34"},
+		// Memory metered in bytes × seconds and billed in GiB-seconds.
+		{strp("114687438.6260564904659986"), strp("0.0000045"), "516.09", "114687438.626", "0.0000045"},
+		{strp("89693.5900763180106878"), strp("0.0000045"), "0.4", "89693.59", "0.0000045"},
+		{strp("1.5"), strp("330"), "495", "1.5", "330"},
+		// 1.333 × 300 is 399.90 and 1.3333 × 300 399.99; five places come to 400.
+		{strp("1.33333333"), strp("300"), "400", "1.33333", "300"},
+		// Too small for three places: never printed as zero.
+		{strp("0.0004"), strp("0"), "0", "0.0004", "0"},
+		// An adjusted fee: 2.00049 × 1000 is 2000.49, not OpenMeter's 2000.
+		// Rounding to 2 would hide the adjustment as ordinary usage.
+		{strp("2.00049"), strp("1000"), "2000", "1", "2000"},
+		// No rounding Stripe takes comes to the amount.
+		{strp("0.0000000000005"), strp("10000000000"), "5", "1", "5"},
 	} {
 		amount := decimal.RequireFromString(tt.amount)
 		if q, u := quantityAndUnit(tt.quantity, tt.unit, amount); q != tt.wantQ || u != tt.wantU {
