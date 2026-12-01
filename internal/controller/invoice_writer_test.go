@@ -381,6 +381,9 @@ func TestQuantityAndUnit(t *testing.T) {
 		{strp("1.33333333"), strp("300"), "400", "1.33333", "300"},
 		// Too small for three places: never printed as zero.
 		{strp("0.0004"), strp("0"), "0", "0.0004", "0"},
+		// An adjusted fee: 2.00049 × 1000 is 2000.49, not OpenMeter's 2000.
+		// Rounding to 2 would hide the adjustment as ordinary usage.
+		{strp("2.00049"), strp("1000"), "2000", "1", "2000"},
 		// No rounding Stripe takes comes to the amount.
 		{strp("0.0000000000005"), strp("10000000000"), "5", "1", "5"},
 	} {

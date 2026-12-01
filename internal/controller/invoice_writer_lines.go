@@ -251,14 +251,15 @@ const (
 // flat price) becomes one of its amount.
 //
 // The quantity is printed on the invoice, and metered usage converted
-// between units carries twenty-odd decimal places. It's rounded to the
-// fewest places, from three, that still come to the amount and aren't
-// zero.
+// between units carries twenty-odd decimal places. Once OpenMeter's own
+// quantity comes to the amount, it's rounded to the fewest places, from
+// three, that still do and aren't zero. Rounding first would let an
+// adjusted amount pass as ordinary usage.
 func quantityAndUnit(quantity, perUnit *string, amount decimal.Decimal) (string, string) {
 	if quantity != nil && perUnit != nil {
 		q, err1 := decimal.NewFromString(*quantity)
 		u, err2 := decimal.NewFromString(*perUnit)
-		if err1 == nil && err2 == nil && q.IsPositive() && !u.IsNegative() {
+		if err1 == nil && err2 == nil && q.IsPositive() && !u.IsNegative() && q.Mul(u).Round(2).Equal(amount) {
 			for places := int32(invoiceQuantityPlaces); places <= stripeQuantityPlaces; places++ {
 				if r := q.Round(places); r.IsPositive() && r.Mul(u).Round(2).Equal(amount) {
 					return r.String(), u.String()
