@@ -94,7 +94,9 @@ const (
 // account moved onto its contract after the contract started, with the
 // OpenMeter subscription it moved onto as the value: the contract's
 // recurring fees are still to be charged for the days before that
-// subscription started (see contract_catchup.go). Removed once they are.
+// subscription started (see contract_catchup.go). The value gains
+// ";invoiced" once the contract's first charges are invoiced, while fees
+// billed in arrears wait to be caught up. Removed once every fee is.
 const ContractCatchUpAnnotation = "openmeter.miloapis.com/contractCatchUp"
 
 // Event reasons for a contract the account moved onto after it started.
@@ -431,8 +433,8 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		}
 	}
 
-	if subscriptionID := be.Annotations[ContractCatchUpAnnotation]; subscriptionID != "" && be.Spec.Contract != nil && !stopped {
-		wait, err := r.chargeContractCatchUp(ctx, &be, &account, subscribed, subscriptionID, now)
+	if record := be.Annotations[ContractCatchUpAnnotation]; record != "" && be.Spec.Contract != nil && !stopped {
+		wait, err := r.chargeContractCatchUp(ctx, &be, &account, subscribed, record, now)
 		if err != nil {
 			return r.openMeterFailed(ctx, &be, fmt.Errorf("charge the days before the contract's subscription started: %w", err))
 		}

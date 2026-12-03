@@ -13,8 +13,10 @@ from=$(live_subscription | jq -r '.activeFrom | sub("\\.[0-9]+Z$"; "Z")')
 want=$(expected_first "$from")
 
 check() {
-  # The entitlement no longer waits to catch up: the provider invoiced it.
-  [ -z "$(kubectl get billingentitlement "$ENTITLEMENT" -n "$NS" -o jsonpath='{.metadata.annotations.openmeter\.miloapis\.com/contractCatchUp}')" ] || return 1
+  # The provider has invoiced the first charges: the entitlement records
+  # it, or, with every fee caught up, no longer waits on the catch-up.
+  record=$(kubectl get billingentitlement "$ENTITLEMENT" -n "$NS" -o jsonpath='{.metadata.annotations.openmeter\.miloapis\.com/contractCatchUp}')
+  [ -z "$record" ] || [ "${record%;invoiced}" != "$record" ] || return 1
   invoices=$(om_get "/billing/invoices?customers=${id}&expand=lines" |
     jq -c '[.items[]? | select(.status != "gathering") | {id, status, total: .totals.total,
       lines: [.lines[]? | select(.deletedAt == null) | {name, total: .totals.total, from: .period.from, to: .period.to}]}]') || return 1

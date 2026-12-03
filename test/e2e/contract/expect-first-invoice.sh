@@ -32,10 +32,14 @@ id=$(customer_id)
 if [ "$late" = true ]; then
   [ "$(events ContractCatchUpCharged)" -ge 1 ] || fail "the subscription started at ${from}, after the contract's start at ${start}, with no ContractCatchUpCharged event"
   echo "OK: the subscription started late, at ${from}, and the provider caught up the time from ${start}"
-  caught_up() {
-    [ -z "$(kubectl get billingentitlement "$ENTITLEMENT" -n "$NS" -o jsonpath='{.metadata.annotations.openmeter\.miloapis\.com/contractCatchUp}')" ]
+  # Recorded as invoiced, or gone once every fee is caught up: the fees
+  # billed in arrears are caught up when OpenMeter works out their first
+  # period, which needn't be yet.
+  invoiced() {
+    record=$(kubectl get billingentitlement "$ENTITLEMENT" -n "$NS" -o jsonpath='{.metadata.annotations.openmeter\.miloapis\.com/contractCatchUp}')
+    [ -z "$record" ] || [ "${record%;invoiced}" != "$record" ]
   }
-  retry 20 caught_up || fail "the provider didn't invoice the contract's first charges once its subscription started"
+  retry 20 invoiced || fail "the provider didn't invoice the contract's first charges once its subscription started" "${record:-}"
 else
   [ "$(events ContractCatchUpCharged)" = 0 ] || fail "ContractCatchUpCharged for a subscription that started on time, at ${from}"
   echo "OK: the subscription started at the contract's start"

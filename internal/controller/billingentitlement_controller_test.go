@@ -1141,6 +1141,54 @@ func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
 		}
 	})
 
+	t.Run("a fee billed in arrears doesn't hold up the first invoice", func(t *testing.T) {
+		audit := billingv1alpha1.ServicePricingSnapshot{
+			Name: "audit-fee", BillingTiming: billingv1alpha1.BillingTimingInArrears,
+			Spec: billingv1alpha1.ServicePricingSpec{
+				DisplayName: "Audit", ChargeType: billingv1alpha1.ChargeTypeRecurring,
+				Amount: "900.00", Interval: billingv1alpha1.ChargeIntervalQuarterly,
+			},
+		}
+		withAudit := offer.DeepCopy()
+		withAudit.Spec.ServicePricings = append(withAudit.Spec.ServicePricings, audit)
+		r, omc, _ := newEntitlementReconciler(t, contract(), testAccount(), withAudit)
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+
+		// Started, with no first period for the audit fee yet: the first
+		// invoice goes out, and the audit fee waits.
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		res := reconcileEntitlement(t, r, testBEName)
+		be, _ := getEntitlement(t, r, testBEName)
+		if len(omc.invoiced) != 1 || be.Annotations[ContractCatchUpAnnotation] != "sub-2;invoiced" || res.RequeueAfter != contractCatchUpArrearsPoll {
+			t.Fatalf("invoiced %v, %s %q, requeue %v; want the first charges invoiced and the audit fee waiting",
+				omc.invoiced, ContractCatchUpAnnotation, be.Annotations[ContractCatchUpAnnotation], res.RequeueAfter)
+		}
+
+		// OpenMeter works out the audit fee's first period: it's caught up,
+		// due with it, and nothing is invoiced again.
+		auditEnd := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
+		var price om.RateCardUsageBasedPrice
+		_ = price.FromFlatPriceWithPaymentTerm(om.FlatPriceWithPaymentTerm{Type: om.FlatPriceWithPaymentTermTypeFlat, Amount: "254.80"})
+		auditDescription := "ServicePricing audit-fee"
+		omc.feeLines = append(omc.feeLines, openmeter.FeeLineRef{InvoiceStatus: om.InvoiceStatusGathering, Line: om.InvoiceLine{
+			Id: "audit-line", Name: "Audit", Description: &auditDescription, Currency: "USD",
+			Period: om.Period{From: subscribedAt, To: auditEnd}, InvoiceAt: auditEnd, Price: &price,
+		}})
+		r.Now = func() time.Time { return subscribedAt.Add(15 * time.Minute) }
+		reconcileEntitlement(t, r, testBEName)
+		line, ok := omc.catchUps[testBEName+"-uid/audit-fee"]
+		if !ok || !line.InvoiceAt.Equal(auditEnd) || len(omc.invoiced) != 1 {
+			t.Errorf("audit catch-up %+v (%v), invoiced %v; want it due with its fee on %s, and no second invoice", line, ok, omc.invoiced, auditEnd)
+		}
+		be, _ = getEntitlement(t, r, testBEName)
+		if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok {
+			t.Errorf("%s left once every fee is caught up", ContractCatchUpAnnotation)
+		}
+	})
+
 	t.Run("not charged again over the previous plan's fees", func(t *testing.T) {
 		r, omc, rec := newEntitlementReconciler(t, contract(), testAccount(), offer.DeepCopy())
 		r.Now = func() time.Time { return now }

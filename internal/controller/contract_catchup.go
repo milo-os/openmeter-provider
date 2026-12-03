@@ -46,9 +46,21 @@ const (
 	// onto its contract late. An account on a contract since before the
 	// provider recorded ContractStartedAnnotation is never charged again.
 	contractCatchUpWindow = time.Hour
-	// contractCatchUpPoll is how often the provider looks for the fees'
-	// first periods while OpenMeter works them out.
+	// contractCatchUpPoll is how often the provider looks for the first
+	// period of the fees billed in advance while OpenMeter works them out:
+	// the first invoice waits for them.
 	contractCatchUpPoll = 5 * time.Second
+	// contractCatchUpArrearsPoll is how often it looks for the first period
+	// of a fee billed in arrears once the first invoice is out. OpenMeter
+	// lines up charges only as far as the next billing date, so a quarterly
+	// or annual fee's first period shows up within its last month, which an
+	// hourly look (or the entitlement's half-hourly resync) catches well
+	// before it's invoiced, with its catch-up due alongside.
+	contractCatchUpArrearsPoll = time.Hour
+	// contractCatchUpInvoiced ends ContractCatchUpAnnotation's value once
+	// the contract's first charges have been invoiced, while fees billed in
+	// arrears are still to be caught up.
+	contractCatchUpInvoiced = ";invoiced"
 )
 
 // recordContractCatchUp records ContractCatchUpAnnotation when current, the
@@ -78,12 +90,16 @@ func (r *BillingEntitlementReconciler) recordContractCatchUp(ctx context.Context
 }
 
 // chargeContractCatchUp adds the catch-up line of each of offer's recurring
-// fees for the account's contract, whose subscription subscriptionID
-// started after it. It returns how soon to look again while OpenMeter is
-// still working out a fee's first period, and removes
-// ContractCatchUpAnnotation once every fee is caught up.
+// fees for the account's contract, whose subscription started after it, as
+// ContractCatchUpAnnotation's value (record) names it. Once the subscription
+// starts and every fee billed in advance is caught up, it invoices the
+// contract's first charges together and records that on the annotation.
+// It returns how soon to look again while a fee's first period is still to
+// come from OpenMeter, and removes the annotation once every fee is caught
+// up.
 func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context, be *billingv1alpha1.BillingEntitlement,
-	account *billingv1alpha1.BillingAccount, offer *billingv1alpha1.Offer, subscriptionID string, now time.Time) (time.Duration, error) {
+	account *billingv1alpha1.BillingAccount, offer *billingv1alpha1.Offer, record string, now time.Time) (time.Duration, error) {
+	subscriptionID, invoiced := strings.CutSuffix(record, contractCatchUpInvoiced)
 	customer, err := r.OpenMeterClient.GetCustomer(ctx, openmeter.CustomerKey(account.UID))
 	if errors.Is(err, openmeter.ErrCustomerNotFound) {
 		return contractCatchUpPoll, nil
@@ -106,7 +122,9 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 
 	var charged, separate, unpriced []string
 	var catchUps []openmeter.ChargeLineRef
-	waiting := false
+	// waiting is for the first period of a fee billed in advance, which the
+	// first invoice needs; waitingArrears for one billed in arrears.
+	waiting, waitingArrears := false, false
 	// Days the account's previous plan already charged fixed fees for
 	// aren't charged again: billing refuses a contract starting before
 	// today over an Offer with recurring fees, but not one set on a new
@@ -131,7 +149,11 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 		first, ok := firstFeeLine(lines, sp.Name)
 		if !ok {
 			// OpenMeter hasn't worked out the fee's first period yet.
-			waiting = true
+			if feeInArrears(sp) {
+				waitingArrears = true
+			} else {
+				waiting = true
+			}
 			continue
 		}
 		line, err := catchUpLine(sp, first, uid, anchor, startsAt, now)
@@ -172,7 +194,7 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 			"the days from the contract's start, %s, to its subscription's aren't charged for these fees, which need a charge for them: %s",
 			startsAt.Format(time.RFC3339), strings.Join(unpriced, "; ")))
 	}
-	if waiting {
+	if waiting && !invoiced {
 		return contractCatchUpPoll, nil
 	}
 
@@ -180,10 +202,38 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 	// now: the one-time fees, the first period of each fee billed in
 	// advance, and their catch-ups. OpenMeter would collect them within
 	// minutes; this is at once, and keeps them on one invoice. A catch-up
-	// for a fee billed in arrears is due, and invoiced, with its fee.
-	if start := subscriptionStart(lines); now.Before(start) {
-		return untilJustAfter(start, now), nil
+	// for a fee billed in arrears is due, and invoiced, with its fee, so the
+	// first invoice doesn't wait for it.
+	if !invoiced {
+		if start := subscriptionStart(lines); now.Before(start) {
+			return untilJustAfter(start, now), nil
+		}
+		if err := r.invoiceFirstCharges(ctx, customerID, lines, catchUps, now); err != nil {
+			return 0, err
+		}
 	}
+	if waiting || waitingArrears {
+		if !invoiced {
+			base := be.DeepCopy()
+			be.Annotations[ContractCatchUpAnnotation] = subscriptionID + contractCatchUpInvoiced
+			if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
+				return 0, fmt.Errorf("record the contract's first charges as invoiced: %w", err)
+			}
+		}
+		return contractCatchUpArrearsPoll, nil
+	}
+	base := be.DeepCopy()
+	delete(be.Annotations, ContractCatchUpAnnotation)
+	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
+		return 0, fmt.Errorf("record the contract's catch-up as done: %w", err)
+	}
+	return 0, nil
+}
+
+// invoiceFirstCharges invoices, together, the subscription's lines and the
+// catch-ups that are due now.
+func (r *BillingEntitlementReconciler) invoiceFirstCharges(ctx context.Context, customerID openmeter.CustomerID,
+	lines []openmeter.FeeLineRef, catchUps []openmeter.ChargeLineRef, now time.Time) error {
 	var due []string
 	for _, ref := range lines {
 		if ref.Pending() && !ref.Line.InvoiceAt.After(now) {
@@ -195,17 +245,13 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 			due = append(due, ref.LineID)
 		}
 	}
-	if len(due) > 0 {
-		if err := r.OpenMeterClient.InvoiceChargeLinesNow(ctx, customerID, due...); err != nil {
-			return 0, fmt.Errorf("invoice the contract's first charges: %w", err)
-		}
+	if len(due) == 0 {
+		return nil
 	}
-	base := be.DeepCopy()
-	delete(be.Annotations, ContractCatchUpAnnotation)
-	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
-		return 0, fmt.Errorf("record the contract's catch-up as done: %w", err)
+	if err := r.OpenMeterClient.InvoiceChargeLinesNow(ctx, customerID, due...); err != nil {
+		return fmt.Errorf("invoice the contract's first charges: %w", err)
 	}
-	return 0, nil
+	return nil
 }
 
 // previousPlanCharged reports whether the account's other subscriptions
