@@ -52,6 +52,13 @@ type fakeSubscriptionClient struct {
 	// catchUps the catch-up lines created, by UID.
 	feeLines []openmeter.FeeLineRef
 	catchUps map[string]openmeter.CatchUpLine
+	// invoiced is each InvoiceChargeLinesNow call's lines.
+	invoiced [][]string
+}
+
+func (f *fakeSubscriptionClient) InvoiceChargeLinesNow(_ context.Context, _ openmeter.CustomerID, lineIDs ...string) error {
+	f.invoiced = append(f.invoiced, lineIDs)
+	return nil
 }
 
 func (f *fakeSubscriptionClient) GetCustomer(_ context.Context, key openmeter.CustomerKey) (om.Customer, error) {
@@ -64,8 +71,8 @@ func (f *fakeSubscriptionClient) SubscriptionFeeLines(_ context.Context, _ openm
 }
 
 func (f *fakeSubscriptionClient) FindCatchUpLine(_ context.Context, _ openmeter.CustomerID, uid string) (*openmeter.ChargeLineRef, error) {
-	if _, ok := f.catchUps[uid]; ok {
-		return &openmeter.ChargeLineRef{LineID: "line-" + uid}, nil
+	if line, ok := f.catchUps[uid]; ok {
+		return &openmeter.ChargeLineRef{LineID: "line-" + uid, InvoiceStatus: om.InvoiceStatusGathering, InvoiceAt: line.InvoiceAt}, nil
 	}
 	return nil, nil
 }
@@ -75,7 +82,7 @@ func (f *fakeSubscriptionClient) CreateCatchUpLine(_ context.Context, _ openmete
 		f.catchUps = map[string]openmeter.CatchUpLine{}
 	}
 	f.catchUps[line.UID] = line
-	return openmeter.ChargeLineRef{LineID: "line-" + line.UID}, nil
+	return openmeter.ChargeLineRef{LineID: "line-" + line.UID, InvoiceStatus: om.InvoiceStatusGathering, InvoiceAt: line.InvoiceAt}, nil
 }
 
 func (f *fakeSubscriptionClient) EndFees(_ context.Context, subscriptionID string, fees []openmeter.FeeEnd, _ time.Time) (openmeter.FeeEndResult, error) {
@@ -1069,12 +1076,26 @@ func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
 			!line.InvoiceAt.Equal(subscribedAt) || line.Name != "Metal" || line.Description == nil || *line.Description != description {
 			t.Errorf("catch-up = %+v, want %s from %s to %s, due with the fee", line, want, startsAt, subscribedAt)
 		}
-		be, _ := getEntitlement(t, r, testBEName)
-		if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok {
-			t.Errorf("%s left once the fee is caught up", ContractCatchUpAnnotation)
-		}
 		if !hasEventPrefix(rec, "Normal "+EventReasonContractCatchUpCharged) {
 			t.Error("no ContractCatchUpCharged event")
+		}
+
+		// Nothing is invoiced before the subscription starts; then the
+		// fee's first period and its catch-up are, together.
+		be, _ := getEntitlement(t, r, testBEName)
+		if len(omc.invoiced) != 0 || be.Annotations[ContractCatchUpAnnotation] != "sub-2" {
+			t.Fatalf("invoiced %v, %s %q before the subscription starts; want nothing yet",
+				omc.invoiced, ContractCatchUpAnnotation, be.Annotations[ContractCatchUpAnnotation])
+		}
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		reconcileEntitlement(t, r, testBEName)
+		want2 := []string{"fee-line", "line-" + testBEName + "-uid/metal-fee"}
+		if len(omc.invoiced) != 1 || strings.Join(omc.invoiced[0], ",") != strings.Join(want2, ",") {
+			t.Errorf("invoiced %v, want %v together", omc.invoiced, want2)
+		}
+		be, _ = getEntitlement(t, r, testBEName)
+		if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok {
+			t.Errorf("%s left once the fee is caught up and invoiced", ContractCatchUpAnnotation)
 		}
 	})
 

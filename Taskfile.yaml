@@ -24,7 +24,7 @@ vars:
   # Billing repo release to pull the MeterDefinition CRD from. The
   # openmeter-provider reconciles billing's MeterDefinition kind, so its CRD
   # must be present in the cluster for the controller to start its watch.
-  BILLING_REPO_REF: "8e8eef52fb1cf3f8a14f945419d9786e4e8ceb7b"
+  BILLING_REPO_REF: "6239aff1bb2715930f3dcc1c46874c82a2bd0487"
   # stripe-provider release to pull the StripePaymentMethod and
   # StripeCustomer CRDs from. BillingAccountReconciler watches both kinds
   # (see stripe_customer.go); without them in the cluster, the controller

@@ -1230,7 +1230,7 @@ func TestFirstPeriodCharge(t *testing.T) {
 		{"from its own start", day(2026, time.November, 20), 1, day(2026, time.November, 20), day(2026, time.December, 20), "500.00", "500.00"},
 		// 3 December to 1 January, of October to January's 92 days.
 		{"part of a quarter", onThe1st, 3, day(2026, time.December, 3), day(2027, time.January, 1), "9200.00", "2900.00"},
-		{"rounded to the cent once", onThe1st, 1, day(2026, time.December, 3), day(2027, time.January, 1), "43200.00", "40412.90"},
+		{"rounded to the cent once", onThe1st, 1, day(2026, time.December, 3), day(2027, time.January, 1), "1000.00", "935.48"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := FirstPeriodCharge(tc.amount, tc.anchor, tc.months, tc.startsAt, tc.end)

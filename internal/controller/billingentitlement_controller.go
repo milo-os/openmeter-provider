@@ -377,6 +377,11 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	case state.Pending != nil:
 		reason = conditionReasonMigrationScheduled
 	}
+	// A subscription that starts shortly (a contract's late start) is
+	// looked at again once it has, so the condition says it's active.
+	if state.Current.ActiveFrom.After(now) {
+		requeueAfter = min(requeueAfter, untilJustAfter(state.Current.ActiveFrom, now))
+	}
 	// Fees that run for a set number of periods are removed once their last
 	// period ends, by the terms of the Offer the subscription is on: while
 	// an amendment waits, which can be until the contract's anniversary,
@@ -390,7 +395,9 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if ends, names := feeEnds(subscribed, startsAt, invoiceDay); len(ends) > 0 {
+	// A subscription that hasn't started yet (a contract's late start) has
+	// its fees ended once it has, on the pass just after its start.
+	if ends, names := feeEnds(subscribed, startsAt, invoiceDay); len(ends) > 0 && !state.Current.ActiveFrom.After(now) {
 		ended, err := r.OpenMeterClient.EndFees(ctx, state.Current.Id, ends, now)
 		if err != nil {
 			return r.openMeterFailed(ctx, &be, fmt.Errorf("end fees after their periods: %w", err))

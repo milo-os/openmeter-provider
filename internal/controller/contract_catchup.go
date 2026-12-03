@@ -28,8 +28,9 @@ import (
 // from then. The days before are charged here, as a catch-up line per fee:
 // from the contract's start to the subscription's, sized so the two come to
 // the fee's first period charged from the contract's start. The catch-up is
-// due when the fee's first period is, so OpenMeter invoices them together,
-// and the invoice writer folds it into the fee's line.
+// due when the fee's first period is, and once the subscription starts the
+// provider invoices what's due together, and the invoice writer folds the
+// catch-up into the fee's line.
 //
 // OpenMeter works out the fee's first period when the subscription is made,
 // and invoices it when the subscription starts, so the catch-up is added in
@@ -104,6 +105,7 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 	}
 
 	var charged, separate, unpriced []string
+	var catchUps []openmeter.ChargeLineRef
 	waiting := false
 	for _, sp := range recurringFees(offer) {
 		uid := string(be.UID) + "/" + sp.Name
@@ -112,6 +114,7 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 			return 0, err
 		}
 		if existing != nil {
+			catchUps = append(catchUps, *existing)
 			continue
 		}
 		first, ok := firstFeeLine(lines, sp.Name)
@@ -130,9 +133,11 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 		if line == nil {
 			continue
 		}
-		if _, err := r.OpenMeterClient.CreateCatchUpLine(ctx, customerID, *line); err != nil {
+		ref, err := r.OpenMeterClient.CreateCatchUpLine(ctx, customerID, *line)
+		if err != nil {
 			return 0, fmt.Errorf("fee %s: %w", sp.Name, err)
 		}
+		catchUps = append(catchUps, ref)
 		what := fmt.Sprintf("%s %s for %s to %s", feeDisplayName(sp), line.AmountBeforeDiscount,
 			line.From.Format(time.RFC3339), line.To.Format(time.RFC3339))
 		charged = append(charged, what)
@@ -159,12 +164,49 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 	if waiting {
 		return contractCatchUpPoll, nil
 	}
+
+	// Once the subscription starts, what's due then is invoiced together
+	// now: the one-time fees, the first period of each fee billed in
+	// advance, and their catch-ups. OpenMeter would collect them within
+	// minutes; this is at once, and keeps them on one invoice. A catch-up
+	// for a fee billed in arrears is due, and invoiced, with its fee.
+	if start := subscriptionStart(lines); now.Before(start) {
+		return untilJustAfter(start, now), nil
+	}
+	var due []string
+	for _, ref := range lines {
+		if ref.Pending() && !ref.Line.InvoiceAt.After(now) {
+			due = append(due, ref.Line.Id)
+		}
+	}
+	for _, ref := range catchUps {
+		if ref.Pending() && !ref.InvoiceAt.After(now) {
+			due = append(due, ref.LineID)
+		}
+	}
+	if len(due) > 0 {
+		if err := r.OpenMeterClient.InvoiceChargeLinesNow(ctx, customerID, due...); err != nil {
+			return 0, fmt.Errorf("invoice the contract's first charges: %w", err)
+		}
+	}
 	base := be.DeepCopy()
 	delete(be.Annotations, ContractCatchUpAnnotation)
 	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
 		return 0, fmt.Errorf("record the contract's catch-up as done: %w", err)
 	}
 	return 0, nil
+}
+
+// subscriptionStart is when the subscription whose fee lines these are
+// starts: where its first period does.
+func subscriptionStart(lines []openmeter.FeeLineRef) time.Time {
+	var start time.Time
+	for _, ref := range lines {
+		if start.IsZero() || ref.Line.Period.From.Before(start) {
+			start = ref.Line.Period.From
+		}
+	}
+	return start
 }
 
 // recurringFees are offer's Recurring pricings with something to charge.
