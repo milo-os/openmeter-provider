@@ -297,6 +297,9 @@ type Client interface {
 	// SubscriptionFeeLines returns the subscription's flat-fee lines on the
 	// customer's gathering invoice or a recent one.
 	SubscriptionFeeLines(ctx context.Context, customerID CustomerID, subscriptionID string) ([]FeeLineRef, error)
+	// OtherFeeLines returns the flat-fee lines other subscriptions of the
+	// customer hold for time between from and to.
+	OtherFeeLines(ctx context.Context, customerID CustomerID, subscriptionID string, from, to time.Time) ([]om.InvoiceLine, error)
 	// FindCatchUpLine finds the catch-up line with uid, or returns nil.
 	FindCatchUpLine(ctx context.Context, customerID CustomerID, uid string) (*ChargeLineRef, error)
 	// CreateCatchUpLine adds a catch-up line to the customer's gathering

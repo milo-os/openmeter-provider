@@ -101,6 +101,37 @@ func (c *client) SubscriptionFeeLines(ctx context.Context, customerID CustomerID
 	return out, nil
 }
 
+// OtherFeeLines returns the flat-fee lines with something to charge that
+// the customer's other subscriptions (not subscriptionID) hold for time
+// between from and to, on the gathering invoice or a recent one: fees the
+// customer was already charged for those days.
+func (c *client) OtherFeeLines(ctx context.Context, customerID CustomerID, subscriptionID string, from, to time.Time) ([]om.InvoiceLine, error) {
+	invoices, err := c.recentInvoicesWithLines(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	var out []om.InvoiceLine
+	for _, inv := range invoices {
+		for _, line := range LineItems(inv) {
+			if line.Subscription == nil || line.Subscription.Subscription.Id == subscriptionID || !isFlatFee(line) ||
+				!line.Period.From.Before(to) || !line.Period.To.After(from) {
+				continue
+			}
+			if amount, err := FlatFeeLineAmount(line); err != nil || mustBeZero(amount) {
+				continue
+			}
+			out = append(out, line)
+		}
+	}
+	return out, nil
+}
+
+// mustBeZero reports whether amount is zero, or isn't a number.
+func mustBeZero(amount string) bool {
+	zero, err := IsZeroDecimal(amount)
+	return err != nil || zero
+}
+
 // FindCatchUpLine finds the catch-up line with uid on the customer's
 // gathering invoice or a recent one, or returns nil.
 func (c *client) FindCatchUpLine(ctx context.Context, customerID CustomerID, uid string) (*ChargeLineRef, error) {

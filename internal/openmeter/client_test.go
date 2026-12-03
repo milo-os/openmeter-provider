@@ -52,6 +52,10 @@ type fakeServer struct {
 	featureCreates int
 	// subscriptions is keyed by subscription id (see serveSubscriptions).
 	subscriptions map[string]om.Subscription
+	// refuseCreates makes creating a subscription on a plan key fail with a
+	// 400: once per entry, scheduled (timed later) creates only when the
+	// value is "scheduled", any create when it's "any".
+	refuseCreates map[string][]string
 	// subscriptionSeq generates subscription ids and orders creation.
 	subscriptionSeq int
 	// subscriptionWrites counts every subscription mutation; v3Changes

@@ -107,6 +107,10 @@ const (
 	// invoiced before its catch-up could join it, so the catch-up is
 	// invoiced on its own.
 	EventReasonContractCatchUpSeparate = "ContractCatchUpSeparate"
+	// EventReasonContractCatchUpSkipped: the account's previous plan
+	// already charged fixed fees for the days before the contract's
+	// subscription, so they aren't charged again.
+	EventReasonContractCatchUpSkipped = "ContractCatchUpSkipped"
 )
 
 // SubscriptionChangedAnnotation records on a BillingEntitlement when this

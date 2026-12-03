@@ -107,7 +107,18 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 	var charged, separate, unpriced []string
 	var catchUps []openmeter.ChargeLineRef
 	waiting := false
+	// Days the account's previous plan already charged fixed fees for
+	// aren't charged again: billing refuses a contract starting before
+	// today over an Offer with recurring fees, but not one set on a new
+	// entitlement after the old one was deleted.
+	skip, err := r.previousPlanCharged(ctx, be, customerID, subscriptionID, lines, startsAt)
+	if err != nil {
+		return 0, err
+	}
 	for _, sp := range recurringFees(offer) {
+		if skip {
+			break
+		}
 		uid := string(be.UID) + "/" + sp.Name
 		existing, err := r.OpenMeterClient.FindCatchUpLine(ctx, customerID, uid)
 		if err != nil {
@@ -195,6 +206,31 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 		return 0, fmt.Errorf("record the contract's catch-up as done: %w", err)
 	}
 	return 0, nil
+}
+
+// previousPlanCharged reports whether the account's other subscriptions
+// charged fixed fees for the days from the contract's start to its
+// subscription's, so they mustn't be caught up, and says so in an event.
+// Catch-up lines are the provider's own, on no subscription, so the answer
+// doesn't change once they're added.
+func (r *BillingEntitlementReconciler) previousPlanCharged(ctx context.Context, be *billingv1alpha1.BillingEntitlement,
+	customerID openmeter.CustomerID, subscriptionID string, lines []openmeter.FeeLineRef, startsAt time.Time) (bool, error) {
+	start := subscriptionStart(lines)
+	if start.IsZero() || !start.After(startsAt) {
+		return false, nil
+	}
+	other, err := r.OpenMeterClient.OtherFeeLines(ctx, customerID, subscriptionID, startsAt, start)
+	if err != nil || len(other) == 0 {
+		return false, err
+	}
+	names := make([]string, 0, len(other))
+	for _, l := range other {
+		names = append(names, fmt.Sprintf("%s for %s to %s", l.Name, l.Period.From.UTC().Format(time.RFC3339), l.Period.To.UTC().Format(time.RFC3339)))
+	}
+	r.event(be, "Warning", EventReasonContractCatchUpSkipped, fmt.Sprintf(
+		"the account's previous plan already charged fixed fees from the contract's start, %s, to its subscription's, %s, so those days aren't charged again: %s",
+		startsAt.Format(time.RFC3339), start.UTC().Format(time.RFC3339), strings.Join(names, "; ")))
+	return true, nil
 }
 
 // subscriptionStart is when the subscription whose fee lines these are

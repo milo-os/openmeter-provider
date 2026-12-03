@@ -54,6 +54,9 @@ type fakeSubscriptionClient struct {
 	catchUps map[string]openmeter.CatchUpLine
 	// invoiced is each InvoiceChargeLinesNow call's lines.
 	invoiced [][]string
+	// otherFeeLines are fee lines other subscriptions hold for the days
+	// a catch-up would charge.
+	otherFeeLines []om.InvoiceLine
 }
 
 func (f *fakeSubscriptionClient) InvoiceChargeLinesNow(_ context.Context, _ openmeter.CustomerID, lineIDs ...string) error {
@@ -68,6 +71,10 @@ func (f *fakeSubscriptionClient) GetCustomer(_ context.Context, key openmeter.Cu
 func (f *fakeSubscriptionClient) SubscriptionFeeLines(_ context.Context, _ openmeter.CustomerID, subscriptionID string) ([]openmeter.FeeLineRef, error) {
 	f.calls = append(f.calls, "SubscriptionFeeLines "+subscriptionID)
 	return f.feeLines, nil
+}
+
+func (f *fakeSubscriptionClient) OtherFeeLines(context.Context, openmeter.CustomerID, string, time.Time, time.Time) ([]om.InvoiceLine, error) {
+	return f.otherFeeLines, nil
 }
 
 func (f *fakeSubscriptionClient) FindCatchUpLine(_ context.Context, _ openmeter.CustomerID, uid string) (*openmeter.ChargeLineRef, error) {
@@ -1131,6 +1138,25 @@ func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
 		}
 		if !hasEventPrefix(rec, "Warning "+EventReasonContractCatchUpSeparate) {
 			t.Error("no ContractCatchUpSeparate warning")
+		}
+	})
+
+	t.Run("not charged again over the previous plan's fees", func(t *testing.T) {
+		r, omc, rec := newEntitlementReconciler(t, contract(), testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		omc.otherFeeLines = []om.InvoiceLine{{Id: "old-fee", Name: "Pro plan",
+			Period: om.Period{From: startsAt.AddDate(0, 0, -2), To: subscribedAt}}}
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.catchUps) != 0 || !hasEventPrefix(rec, "Warning "+EventReasonContractCatchUpSkipped) {
+			t.Errorf("catch-ups %v; want none, and a ContractCatchUpSkipped warning", omc.catchUps)
+		}
+		// The fee's own first period is still invoiced when it starts.
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.invoiced) != 1 || strings.Join(omc.invoiced[0], ",") != "fee-line" {
+			t.Errorf("invoiced %v, want the fee's first period alone", omc.invoiced)
 		}
 	})
 

@@ -504,8 +504,13 @@ func (c *client) createSubscription(ctx context.Context, desired DesiredSubscrip
 // startLate moves the customer off step.target onto desired's plan,
 // LateStartLead from now: OpenMeter can only change a subscription at once
 // or on a billing date, so step.target is canceled now and the contract's
-// subscription created to start later. If the create fails, the next pass
-// finds no live subscription and creates it then, as late.
+// subscription created to start later.
+//
+// The customer is never left without a subscription. If OpenMeter refuses
+// the later start, the contract's subscription starts now instead (its
+// catch-up is then invoiced on its own); if it refuses that too, the
+// customer goes back onto step.target's plan, billed as before, and the
+// error is returned so the move is tried again.
 func (c *client) startLate(ctx context.Context, desired DesiredSubscription, step subscriptionStep, now time.Time) (om.Subscription, error) {
 	var timing om.SubscriptionTiming
 	if err := timing.FromSubscriptionTimingEnum(om.SubscriptionTimingEnumImmediate); err != nil {
@@ -522,7 +527,32 @@ func (c *client) startLate(ctx context.Context, desired DesiredSubscription, ste
 	if rsp.JSON200 != nil && rsp.JSON200.ActiveTo != nil && rsp.JSON200.ActiveTo.After(ended) {
 		ended = *rsp.JSON200.ActiveTo
 	}
-	return c.createSubscription(ctx, desired, lateStartTime(ended, desired.LateStartLead))
+	sub, lateErr := c.createSubscription(ctx, desired, lateStartTime(ended, desired.LateStartLead))
+	if lateErr == nil {
+		return sub, nil
+	}
+	if sub, err := c.createSubscription(ctx, desired, time.Time{}); err == nil {
+		return sub, nil
+	}
+	previous := desired
+	if step.target.Plan == nil {
+		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w", desired.PlanKey, step.target.Id, lateErr)
+	}
+	previous.PlanKey = step.target.Plan.Key
+	previous.BillingAnchor = nil
+	if !step.target.BillingAnchor.IsZero() {
+		anchor := step.target.BillingAnchor
+		previous.BillingAnchor = &anchor
+	}
+	if step.target.Metadata != nil {
+		previous.Metadata = *step.target.Metadata
+	}
+	if _, err := c.createSubscription(ctx, previous, time.Time{}); err != nil {
+		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w; and back onto plan %s: %w",
+			desired.PlanKey, step.target.Id, lateErr, previous.PlanKey, err)
+	}
+	return om.Subscription{}, fmt.Errorf("subscribe to plan %s: %w; the customer is back on plan %s until the next attempt",
+		desired.PlanKey, lateErr, previous.PlanKey)
 }
 
 // lateStartTime is when a contract's subscription starts late: lead after

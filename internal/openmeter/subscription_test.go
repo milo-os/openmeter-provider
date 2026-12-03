@@ -197,6 +197,19 @@ func (f *fakeServer) serveSubscriptions(w http.ResponseWriter, r *http.Request) 
 			problem(http.StatusConflict, "only_single_subscription_allowed_per_customer_at_a_time")
 			return true
 		}
+		if refused := f.refuseCreates[body.Plan.Key]; len(refused) > 0 {
+			scheduled := false
+			if body.Timing != nil {
+				if at, err := v1ChangeTime(*body.Timing); err == nil && at.After(f.now()) {
+					scheduled = true
+				}
+			}
+			if refused[0] == "any" || scheduled {
+				f.refuseCreates[body.Plan.Key] = refused[1:]
+				problem(http.StatusBadRequest, "plan refused")
+				return true
+			}
+		}
 		plan, ok := f.activePlan(body.Plan.Key)
 		if !ok {
 			problem(http.StatusNotFound, "plan not found")
@@ -1189,6 +1202,54 @@ func TestEnsureSubscription_LateStart(t *testing.T) {
 			t.Errorf("state = %+v, want a change onto q with the contract's anchor", state)
 		}
 		scheduledFor(t, state.Current, before)
+	})
+
+	t.Run("started now when the later start is refused", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		if _, err := c.EnsureSubscription(context.Background(), desiredSub("p")); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		f.refuseCreates = map[string][]string{"q": {"scheduled"}}
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil {
+			t.Fatalf("move onto q: %v", err)
+		}
+		if state.Current.Status != om.SubscriptionStatusActive || state.Current.Plan.Key != "q" {
+			t.Errorf("state = %+v, want q started now", state.Current)
+		}
+	})
+
+	t.Run("back on the previous plan when the contract's is refused", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		old, err := c.EnsureSubscription(context.Background(), desiredSub("p"))
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		f.refuseCreates = map[string][]string{"q": {"any", "any"}}
+		if _, err := c.EnsureSubscription(context.Background(), late("q")); err == nil || !strings.Contains(err.Error(), "back on plan p") {
+			t.Fatalf("EnsureSubscription error = %v, want it to say the customer is back on p", err)
+		}
+		var live []om.Subscription
+		for _, sub := range f.subscriptions {
+			if sub.Status != om.SubscriptionStatusInactive {
+				live = append(live, sub)
+			}
+		}
+		if len(live) != 1 || live[0].Plan.Key != "p" || live[0].Status != om.SubscriptionStatusActive || live[0].Id == old.Current.Id {
+			t.Errorf("live subscriptions %+v, want a new active one on p", live)
+		}
+
+		// The next pass tries the move again, and it goes through.
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil || state.Current.Plan.Key != "q" {
+			t.Errorf("second attempt: %+v, %v; want onto q", state.Current, err)
+		}
 	})
 
 	t.Run("changed at once when the account can't pay", func(t *testing.T) {
