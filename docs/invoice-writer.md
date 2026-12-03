@@ -127,7 +127,28 @@ A charge staff added becomes one line from its `Charge`, as billing's
 describes:
 - its description, quantity, unit price, tax, discount and note;
 - its pricing, or `customChargePricing` for a charge with no catalog item;
-- its namespace/name, UID and who added it, in the line's metadata.
+- its namespace/name, UID and who added it, and its `pricingUnit` as
+  `datum_pricing_unit` when set, in the line's metadata. None of these is
+  printed.
+
+The line's amount is the charge's quantity × unit price, rounded to the
+cent half away from zero, as billing rounds it. A unit price can have up to
+12 decimal places: 192 × 26.480729 bills 5084.30.
+
+### Due Date
+
+A charge invoiced now can set `spec.daysUntilDue`, its own due date in
+place of the account's payment-terms net days. When charges on a real
+invoice (`purpose: Invoice`, never a preview) set it, the provider puts it
+on the `StripeInvoice` as `spec.daysUntilDue`, and stripe-provider gives
+the sent invoice that many days to pay. Billing has every charge invoiced
+together give the same days. If they don't, the provider uses the smallest
+and logs the charges' days once. With none set it's left out, and the
+account's net days apply.
+
+The days are written with the lines, before the invoice is marked to
+finalize. A change to them afterwards holds the invoice, as a change to
+its lines does.
 
 Before telling OpenMeter the draft is written, the provider checks Stripe's
 subtotal less discounts against OpenMeter's amount less discounts. Tax
@@ -166,7 +187,10 @@ again only if the reason changes. Causes:
 - a discount Stripe can't express;
 - Stripe's total differing from OpenMeter's;
 - more than 250 lines;
-- lines changed after the invoice was marked to finalize.
+- lines, or its charges' due days, changed after the invoice was marked to
+  finalize;
+- a `StripeInvoice` CRD from before `spec.daysUntilDue`, which drops a
+  charge's due days: stripe-provider has to be updated first.
 
 Events expire, so each account also has two gauges to alert on, set on
 every reconcile:

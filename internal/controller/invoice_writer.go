@@ -19,8 +19,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
@@ -71,6 +73,9 @@ const (
 	// Stripe line, as datum_service_pricing and datum_om_line.
 	lineMetadataServicePricing = "service_pricing"
 	lineMetadataOpenMeterLine  = "om_line"
+	// lineMetadataPricingUnit goes on a charge's Stripe line, as
+	// datum_pricing_unit, when the charge says what its price is per.
+	lineMetadataPricingUnit = "pricing_unit"
 )
 
 // InvoiceWriter is the invoice writer's configuration for
@@ -225,13 +230,14 @@ func (r *BillingAccountReconciler) setInvoiceWriterReady(ctx context.Context, ac
 
 // syncInvoiceToWriter moves one invoice waiting on a hook along.
 func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, account *billingv1alpha1.BillingAccount, inv om.Invoice) error {
-	lines, held, err := r.invoiceWriterLines(ctx, inv, feeSupplyDates(account))
+	lines, dues, held, err := r.invoiceWriterLines(ctx, inv, feeSupplyDates(account))
 	if err != nil {
 		return err
 	}
 	if held != "" {
 		return heldInvoice(held)
 	}
+	daysUntilDue := r.invoiceDaysUntilDue(ctx, account, inv, dues)
 
 	key := types.NamespacedName{Namespace: account.Namespace, Name: stripeInvoiceNameFor(inv.Id)}
 	var si stripev1alpha1.StripeInvoice
@@ -241,7 +247,7 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 		if len(lines) == 0 {
 			return r.deleteEmptyInvoice(ctx, account, inv)
 		}
-		si = r.desiredStripeInvoice(account, inv, lines)
+		si = r.desiredStripeInvoice(account, inv, lines, daysUntilDue)
 		if err := controllerutil.SetOwnerReference(account, &si, r.Scheme()); err != nil {
 			return fmt.Errorf("own StripeInvoice: %w", err)
 		}
@@ -249,7 +255,7 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 			return fmt.Errorf("create StripeInvoice %s: %w", key.Name, err)
 		}
 		r.event(account, "Normal", EventReasonInvoiceWriter, "Writing OpenMeter invoice %s to Stripe as StripeInvoice %s", inv.Id, key.Name)
-		return nil
+		return dueDaysDropped(&si, daysUntilDue)
 	case err != nil:
 		return fmt.Errorf("get StripeInvoice %s: %w", key.Name, err)
 	}
@@ -266,10 +272,26 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 		}
 		base := si.DeepCopy()
 		si.Spec.Lines = lines
+		si.Spec.DaysUntilDue = daysUntilDue
 		if err := r.Patch(ctx, &si, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return fmt.Errorf("update StripeInvoice %s's lines: %w", si.Name, err)
 		}
-		return nil
+		return dueDaysDropped(&si, daysUntilDue)
+	}
+	// The due days are set before the invoice is marked to finalize, and
+	// stripe-provider writes the draft again for them, so it's finalized
+	// with them.
+	if !ptr.Equal(si.Spec.DaysUntilDue, daysUntilDue) {
+		if si.Spec.Finalize {
+			return heldInvoice(fmt.Sprintf(
+				"its charges' due days changed after StripeInvoice %s was marked to finalize; Stripe keeps the due date it was written with", si.Name))
+		}
+		base := si.DeepCopy()
+		si.Spec.DaysUntilDue = daysUntilDue
+		if err := r.Patch(ctx, &si, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return fmt.Errorf("update StripeInvoice %s's due days: %w", si.Name, err)
+		}
+		return dueDaysDropped(&si, daysUntilDue)
 	}
 
 	switch inv.StatusDetails.ExtendedStatus {
@@ -386,8 +408,39 @@ func (r *BillingAccountReconciler) deleteEmptyInvoice(ctx context.Context, accou
 	return nil
 }
 
+// invoiceDaysUntilDue is the StripeInvoice's due days from its charges'
+// (see chargesDaysUntilDue), logging, once, charges that disagree.
+func (r *BillingAccountReconciler) invoiceDaysUntilDue(ctx context.Context, account *billingv1alpha1.BillingAccount, inv om.Invoice, dues []chargeDueDays) *int32 {
+	days, differ := chargesDaysUntilDue(dues)
+	if differ {
+		given := make([]string, 0, len(dues))
+		for _, d := range dues {
+			given = append(given, fmt.Sprintf("%s: %d", d.charge, d.days))
+		}
+		msg := strings.Join(given, ", ")
+		key := noticePrefix(client.ObjectKeyFromObject(account)) + "InvoiceWriterDueDays/" + inv.Id
+		if r.notices.changed(key, msg) {
+			log.FromContext(ctx).Info("Charges on one invoice give different due days; using the smallest",
+				"invoice", inv.Id, "daysUntilDue", *days, "charges", msg)
+		}
+	}
+	return days
+}
+
+// dueDaysDropped holds the invoice when the API server didn't keep the due
+// days just written: a StripeInvoice CRD from before spec.daysUntilDue
+// prunes it. Without this the writer would write them again every pass,
+// and never move the invoice on.
+func dueDaysDropped(si *stripev1alpha1.StripeInvoice, want *int32) error {
+	if want != nil && si.Spec.DaysUntilDue == nil {
+		return heldInvoice(fmt.Sprintf(
+			"StripeInvoice %s didn't keep spec.daysUntilDue; its CRD needs the stripe-provider version that has it", si.Name))
+	}
+	return nil
+}
+
 // desiredStripeInvoice is the StripeInvoice that writes inv.
-func (r *BillingAccountReconciler) desiredStripeInvoice(account *billingv1alpha1.BillingAccount, inv om.Invoice, lines []stripev1alpha1.StripeInvoiceLine) stripev1alpha1.StripeInvoice {
+func (r *BillingAccountReconciler) desiredStripeInvoice(account *billingv1alpha1.BillingAccount, inv om.Invoice, lines []stripev1alpha1.StripeInvoiceLine, daysUntilDue *int32) stripev1alpha1.StripeInvoice {
 	return stripev1alpha1.StripeInvoice{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      stripeInvoiceNameFor(inv.Id),
@@ -399,6 +452,7 @@ func (r *BillingAccountReconciler) desiredStripeInvoice(account *billingv1alpha1
 			Purpose:           stripev1alpha1.StripeInvoicePurposeInvoice,
 			Currency:          string(inv.Currency),
 			Lines:             lines,
+			DaysUntilDue:      daysUntilDue,
 			Source: &stripev1alpha1.StripeInvoiceSource{
 				System:    stripev1alpha1.StripeInvoiceSourceOpenMeter,
 				InvoiceID: inv.Id,
