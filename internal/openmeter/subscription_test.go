@@ -213,7 +213,12 @@ func (f *fakeServer) serveSubscriptions(w http.ResponseWriter, r *http.Request) 
 				from = at
 			}
 		}
-		sub := f.newSubscription(cust.Id, plan, om.SubscriptionStatusActive, from, body.Metadata)
+		status := om.SubscriptionStatusActive
+		if from.After(f.now()) {
+			// Starting later, as OpenMeter schedules it.
+			status = om.SubscriptionStatusScheduled
+		}
+		sub := f.newSubscription(cust.Id, plan, status, from, body.Metadata)
 		if body.BillingAnchor != nil {
 			sub = f.setAnchor(sub.Id, *body.BillingAnchor)
 		}
@@ -1119,6 +1124,124 @@ func TestEnsureSubscription_StartsAtTheContractStart(t *testing.T) {
 			t.Errorf("plan %s, timed change %v; want an immediate change onto q", state.Current.Plan.Key, timed)
 		}
 	})
+}
+
+// A contract that started before the account moves onto it starts its
+// subscription LateStartLead later, so the days before can be caught up
+// before OpenMeter invoices the first period: created then, or, from
+// another subscription, after canceling that one now. An account that
+// can't pay is changed at once instead, never left without a subscription.
+func TestEnsureSubscription_LateStart(t *testing.T) {
+	startsAt := time.Now().Add(-5 * time.Hour).Truncate(time.Hour)
+	lead := 30 * time.Second
+	late := func(planKey string) DesiredSubscription {
+		d := desiredSub(planKey)
+		d.BillingAnchor = &startsAt
+		d.MoveAnchor = true
+		d.StartsAt = &startsAt
+		d.LateStartLead = lead
+		d.Now = time.Now()
+		return d
+	}
+	scheduledFor := func(t *testing.T, sub om.Subscription, before time.Time) {
+		t.Helper()
+		if sub.Status != om.SubscriptionStatusScheduled || sub.ActiveFrom.Before(before.Add(lead)) || sub.ActiveFrom.After(before.Add(lead+3*time.Second)) {
+			t.Errorf("subscription %s from %s, want scheduled %s after %s", sub.Status, sub.ActiveFrom, lead, before)
+		}
+	}
+
+	t.Run("created later", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		before := time.Now()
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil {
+			t.Fatalf("EnsureSubscription: %v", err)
+		}
+		scheduledFor(t, state.Current, before)
+
+		// The scheduled subscription is the one wanted: nothing more to do.
+		again, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil || again.Changed || again.Current.Id != state.Current.Id {
+			t.Errorf("second pass: %+v, %v; want it converged on %s", again, err, state.Current.Id)
+		}
+	})
+
+	t.Run("moved off another subscription", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		old, err := c.EnsureSubscription(context.Background(), desiredSub("p"))
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		before := time.Now()
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil {
+			t.Fatalf("move onto q: %v", err)
+		}
+		if got := f.subscriptions[old.Current.Id]; got.Status != om.SubscriptionStatusInactive || got.ActiveTo == nil {
+			t.Errorf("old subscription %s, ends %v; want canceled now", got.Status, got.ActiveTo)
+		}
+		if !state.Changed || state.Current.Plan.Key != "q" || state.Current.BillingAnchor.IsZero() {
+			t.Errorf("state = %+v, want a change onto q with the contract's anchor", state)
+		}
+		scheduledFor(t, state.Current, before)
+	})
+
+	t.Run("changed at once when the account can't pay", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		if _, err := c.EnsureSubscription(context.Background(), desiredSub("p")); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		d := late("q")
+		d.PaymentNotReady = true
+		state, err := c.EnsureSubscription(context.Background(), d)
+		if err != nil {
+			t.Fatalf("move onto q: %v", err)
+		}
+		if state.Current.Status != om.SubscriptionStatusActive || state.Current.Plan.Key != "q" {
+			t.Errorf("state = %+v, want an immediate change onto q", state.Current)
+		}
+	})
+}
+
+func TestFirstPeriodCharge(t *testing.T) {
+	day := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+	onThe1st := day(2025, time.January, 1)
+	for _, tc := range []struct {
+		name             string
+		anchor           time.Time
+		months           int
+		startsAt, end    time.Time
+		amount, expected string
+	}{
+		// 29 of December's 31 days.
+		{"part of a month", onThe1st, 1, day(2026, time.December, 3), day(2027, time.January, 1), "3100.00", "2900.00"},
+		{"a whole month", onThe1st, 1, day(2026, time.December, 1), day(2027, time.January, 1), "3100.00", "3100.00"},
+		// 15 to 30 November, 16 of 30 days, then all December.
+		{"part of a month and a whole one", onThe1st, 1, day(2026, time.November, 15), day(2027, time.January, 1), "3000.00", "4600.00"},
+		// Billed on its start day, the 20th: the 20th to the 20th.
+		{"from its own start", day(2026, time.November, 20), 1, day(2026, time.November, 20), day(2026, time.December, 20), "500.00", "500.00"},
+		// 3 December to 1 January, of October to January's 92 days.
+		{"part of a quarter", onThe1st, 3, day(2026, time.December, 3), day(2027, time.January, 1), "9200.00", "2900.00"},
+		{"rounded to the cent once", onThe1st, 1, day(2026, time.December, 3), day(2027, time.January, 1), "43200.00", "40412.90"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := FirstPeriodCharge(tc.amount, tc.anchor, tc.months, tc.startsAt, tc.end)
+			if err != nil || got != tc.expected {
+				t.Errorf("FirstPeriodCharge = %s, %v; want %s", got, err, tc.expected)
+			}
+		})
+	}
+	if _, err := FirstPeriodCharge("100", onThe1st, 1, day(2026, time.December, 3), day(2026, time.December, 15)); err == nil {
+		t.Error("a first period ending off a billing date was accepted")
+	}
 }
 
 func TestPeriodChangeTime(t *testing.T) {

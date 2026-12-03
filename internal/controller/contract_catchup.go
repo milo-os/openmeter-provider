@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	om "github.com/openmeterio/openmeter/api/client/go"
+	"github.com/shopspring/decimal"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	"go.miloapis.com/openmeter-provider/internal/openmeter"
+)
+
+// A contract charged from before its subscription started.
+//
+// Billing lets a contract start up to 31 days before it's set, and a
+// contract set on time can still be moved onto late, when the provider was
+// down on the day. OpenMeter can't start a subscription in the past, so the
+// account moves onto the contract's Offer late, on a subscription that
+// starts contractLateStartLead after the move (DesiredSubscription
+// LateStartLead), and OpenMeter charges each recurring fee's first period
+// from then. The days before are charged here, as a catch-up line per fee:
+// from the contract's start to the subscription's, sized so the two come to
+// the fee's first period charged from the contract's start. The catch-up is
+// due when the fee's first period is, so OpenMeter invoices them together,
+// and the invoice writer folds it into the fee's line.
+//
+// OpenMeter works out the fee's first period when the subscription is made,
+// and invoices it when the subscription starts, so the catch-up is added in
+// between. When it can't be (OpenMeter was slow, or the account couldn't
+// pay and was moved at once), it's invoiced on its own.
+
+const (
+	// contractLateStartLead is how long after the account moves onto a
+	// contract that started earlier its subscription starts.
+	contractLateStartLead = 30 * time.Second
+	// contractCatchUpWindow is how recently a subscription must have
+	// started, if it has, to be taken as the one that moved the account
+	// onto its contract late. An account on a contract since before the
+	// provider recorded ContractStartedAnnotation is never charged again.
+	contractCatchUpWindow = time.Hour
+	// contractCatchUpPoll is how often the provider looks for the fees'
+	// first periods while OpenMeter works them out.
+	contractCatchUpPoll = 5 * time.Second
+)
+
+// recordContractCatchUp records ContractCatchUpAnnotation when current, the
+// subscription the account has just moved onto its contract on, started
+// after the contract and offer has recurring fees to catch up.
+func (r *BillingEntitlementReconciler) recordContractCatchUp(ctx context.Context, be *billingv1alpha1.BillingEntitlement,
+	offer *billingv1alpha1.Offer, current om.Subscription, now time.Time) error {
+	if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok || current.Id == "" {
+		return nil
+	}
+	late := current.ActiveFrom.Sub(be.Spec.Contract.StartsAt.UTC())
+	if late <= openmeter.ContractStartTolerance || now.Sub(current.ActiveFrom) > contractCatchUpWindow {
+		return nil
+	}
+	if len(recurringFees(offer)) == 0 {
+		return nil
+	}
+	base := be.DeepCopy()
+	if be.Annotations == nil {
+		be.Annotations = map[string]string{}
+	}
+	be.Annotations[ContractCatchUpAnnotation] = current.Id
+	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("record the contract's catch-up: %w", err)
+	}
+	return nil
+}
+
+// chargeContractCatchUp adds the catch-up line of each of offer's recurring
+// fees for the account's contract, whose subscription subscriptionID
+// started after it. It returns how soon to look again while OpenMeter is
+// still working out a fee's first period, and removes
+// ContractCatchUpAnnotation once every fee is caught up.
+func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context, be *billingv1alpha1.BillingEntitlement,
+	account *billingv1alpha1.BillingAccount, offer *billingv1alpha1.Offer, subscriptionID string, now time.Time) (time.Duration, error) {
+	customer, err := r.OpenMeterClient.GetCustomer(ctx, openmeter.CustomerKey(account.UID))
+	if errors.Is(err, openmeter.ErrCustomerNotFound) {
+		return contractCatchUpPoll, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	customerID := openmeter.CustomerID(customer.Id)
+	lines, err := r.OpenMeterClient.SubscriptionFeeLines(ctx, customerID, subscriptionID)
+	if err != nil {
+		return 0, err
+	}
+
+	contract := be.Spec.Contract
+	startsAt := contract.StartsAt.UTC()
+	anchor := startsAt
+	if day := contractSetBillingDay(contract, subscriptionBillingAnchor(account).Day()); day > 0 {
+		anchor = billingAnchorOn(day)
+	}
+
+	var charged, separate, unpriced []string
+	waiting := false
+	for _, sp := range recurringFees(offer) {
+		uid := string(be.UID) + "/" + sp.Name
+		existing, err := r.OpenMeterClient.FindCatchUpLine(ctx, customerID, uid)
+		if err != nil {
+			return 0, err
+		}
+		if existing != nil {
+			continue
+		}
+		first, ok := firstFeeLine(lines, sp.Name)
+		if !ok {
+			// OpenMeter hasn't worked out the fee's first period yet.
+			waiting = true
+			continue
+		}
+		line, err := catchUpLine(sp, first, uid, anchor, startsAt, now)
+		if err != nil {
+			// Nothing to retry: OpenMeter's first period isn't one the
+			// provider can price from the contract's start.
+			unpriced = append(unpriced, fmt.Sprintf("%s (%v)", feeDisplayName(sp), err))
+			continue
+		}
+		if line == nil {
+			continue
+		}
+		if _, err := r.OpenMeterClient.CreateCatchUpLine(ctx, customerID, *line); err != nil {
+			return 0, fmt.Errorf("fee %s: %w", sp.Name, err)
+		}
+		what := fmt.Sprintf("%s %s for %s to %s", feeDisplayName(sp), line.AmountBeforeDiscount,
+			line.From.Format(time.RFC3339), line.To.Format(time.RFC3339))
+		charged = append(charged, what)
+		if !first.Pending() {
+			separate = append(separate, what)
+		}
+	}
+
+	if len(charged) > 0 {
+		r.event(be, "Normal", EventReasonContractCatchUpCharged, fmt.Sprintf(
+			"the contract started at %s, before its subscription; charged the days before with each fee's first period: %s",
+			startsAt.Format(time.RFC3339), strings.Join(charged, "; ")))
+	}
+	if len(separate) > 0 {
+		r.event(be, "Warning", EventReasonContractCatchUpSeparate, fmt.Sprintf(
+			"the fees' first period was invoiced before the days before it could join it, so they're invoiced on their own: %s",
+			strings.Join(separate, "; ")))
+	}
+	if len(unpriced) > 0 {
+		r.event(be, "Warning", EventReasonContractCatchUpSeparate, fmt.Sprintf(
+			"the days from the contract's start, %s, to its subscription's aren't charged for these fees, which need a charge for them: %s",
+			startsAt.Format(time.RFC3339), strings.Join(unpriced, "; ")))
+	}
+	if waiting {
+		return contractCatchUpPoll, nil
+	}
+	base := be.DeepCopy()
+	delete(be.Annotations, ContractCatchUpAnnotation)
+	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
+		return 0, fmt.Errorf("record the contract's catch-up as done: %w", err)
+	}
+	return 0, nil
+}
+
+// recurringFees are offer's Recurring pricings with something to charge.
+func recurringFees(offer *billingv1alpha1.Offer) []billingv1alpha1.ServicePricingSnapshot {
+	var out []billingv1alpha1.ServicePricingSnapshot
+	for _, sp := range offer.Spec.ServicePricings {
+		if sp.Spec.ChargeType != billingv1alpha1.ChargeTypeRecurring {
+			continue
+		}
+		if zero, err := openmeter.IsZeroDecimal(sp.Spec.Amount); err == nil && zero {
+			continue
+		}
+		out = append(out, sp)
+	}
+	return out
+}
+
+// firstFeeLine is the line for the first period of pricing's fee among the
+// subscription's lines.
+func firstFeeLine(lines []openmeter.FeeLineRef, pricing string) (openmeter.FeeLineRef, bool) {
+	var first openmeter.FeeLineRef
+	found := false
+	for _, ref := range lines {
+		if pricingFromDescription(ref.Line.Description) != pricing {
+			continue
+		}
+		if !found || ref.Line.Period.From.Before(first.Line.Period.From) {
+			first, found = ref, true
+		}
+	}
+	return first, found
+}
+
+// catchUpLine is the catch-up line for sp's fee, whose first period
+// OpenMeter charges on first: the fee's first period charged from startsAt,
+// on billing dates counted from anchor, less what first charges. It's nil
+// when there's nothing to catch up. The line is due with first, or now
+// when first has already been invoiced.
+func catchUpLine(sp billingv1alpha1.ServicePricingSnapshot, first openmeter.FeeLineRef, uid string,
+	anchor, startsAt, now time.Time) (*openmeter.CatchUpLine, error) {
+	line := first.Line
+	if !line.Period.From.After(startsAt) {
+		return nil, nil
+	}
+	amount, err := openmeter.MultiplyAmount(sp.Spec.Amount, feeQuantity(sp))
+	if err != nil {
+		return nil, err
+	}
+	whole, err := openmeter.FirstPeriodCharge(amount, anchor, intervalMonths(sp.Spec.Interval), startsAt, line.Period.To)
+	if err != nil {
+		return nil, err
+	}
+	charged, err := openmeter.FlatFeeLineAmount(line)
+	if err != nil {
+		return nil, err
+	}
+	diff, err := openmeter.SubtractAmounts(whole, charged)
+	if err != nil {
+		return nil, err
+	}
+	if d, err := decimal.NewFromString(diff); err != nil || !d.IsPositive() {
+		return nil, err
+	}
+	var percent int32
+	if sp.Discount != nil {
+		percent = sp.Discount.Percentage
+	}
+	invoiceAt := line.InvoiceAt
+	if !first.Pending() {
+		invoiceAt = now
+	}
+	tax := line.TaxConfig
+	if tax == nil && line.RateCard != nil {
+		tax = line.RateCard.TaxConfig
+	}
+	return &openmeter.CatchUpLine{
+		UID:                  uid,
+		Pricing:              sp.Name,
+		Currency:             string(line.Currency),
+		Name:                 line.Name,
+		Description:          line.Description,
+		AmountBeforeDiscount: diff,
+		DiscountPercent:      percent,
+		From:                 startsAt,
+		To:                   line.Period.From,
+		InvoiceAt:            invoiceAt,
+		TaxConfig:            tax,
+	}, nil
+}

@@ -99,6 +99,16 @@ type DesiredSubscription struct {
 	// subscription early on one. Otherwise, or later, the subscription
 	// starts now and its first period is prorated.
 	StartsAt *time.Time
+	// LateStartLead, when set, starts a contract's subscription that long
+	// from now rather than at once, when it would otherwise start now:
+	// the contract started before the account moved onto it (see
+	// StartsAt). OpenMeter invoices fees billed in advance the moment a
+	// subscription starts, so a later start leaves time to add a catch-up
+	// line for the days before it (see catchup.go), which OpenMeter then
+	// invoices with the fees' first period. An account on another
+	// subscription has it canceled now, and isn't subscribed in between;
+	// unless it can't pay (PaymentNotReady), when it's changed at once.
+	LateStartLead time.Duration
 	// PaymentNotReady says the account has no way to pay yet: no usable
 	// default payment method and no payment terms. EnsureSubscription then
 	// creates no subscription and returns ErrCustomerBillingNotReady, as
@@ -345,6 +355,20 @@ func (c *client) EnsureSubscription(ctx context.Context, desired DesiredSubscrip
 			}
 			step.at = at
 		}
+		if step.at.IsZero() && desired.LateStartLead > 0 && !leavingBridge {
+			switch {
+			case step.kind == stepCreate:
+				step.at = lateStartTime(now, desired.LateStartLead)
+			case step.kind == stepChange && desired.MoveAnchor && !desired.PaymentNotReady:
+				sub, err := c.startLate(ctx, desired, step, now)
+				if err != nil {
+					return SubscriptionState{}, fmt.Errorf("start the contract's subscription: %w", err)
+				}
+				// Re-listing straight away could still show the canceled
+				// subscription live, and restore it.
+				return SubscriptionState{Current: sub, PlanVersion: activeVersion, Changed: true}, nil
+			}
+		}
 		if step.kind == stepChange {
 			if step.plan, err = c.bridgePlan(ctx, desired, step, *active, subs, now); err != nil {
 				return SubscriptionState{}, fmt.Errorf("bridge the change: %w", err)
@@ -374,31 +398,8 @@ func (c *client) applySubscriptionStep(ctx context.Context, desired DesiredSubsc
 	}
 	switch step.kind {
 	case stepCreate:
-		key := string(desired.CustomerKey)
-		create := om.PlanSubscriptionCreate{
-			CustomerKey: &key,
-			// Version omitted: OpenMeter subscribes to the version active
-			// now, which avoids racing a concurrent publish.
-			Plan:          om.PlanReferenceInput{Key: desired.PlanKey},
-			Metadata:      &metadata,
-			BillingAnchor: desired.BillingAnchor,
-		}
-		if !step.at.IsZero() {
-			var timing om.SubscriptionTiming
-			if err := timing.FromSubscriptionTiming1(step.at); err != nil {
-				return &PermanentError{Err: err}
-			}
-			create.Timing = &timing
-		}
-		var body om.SubscriptionCreate
-		if err := body.FromPlanSubscriptionCreate(create); err != nil {
-			return &PermanentError{Err: err}
-		}
-		rsp, err := c.api.CreateSubscriptionWithResponse(ctx, body)
-		if err != nil {
-			return classify(nil, nil, err)
-		}
-		return classifySubscription(rsp.HTTPResponse, rsp.Body)
+		_, err := c.createSubscription(ctx, desired, step.at)
+		return err
 
 	case stepDeleteScheduled:
 		rsp, err := c.api.DeleteSubscriptionWithResponse(ctx, step.target.Id)
@@ -461,6 +462,73 @@ func (c *client) applySubscriptionStep(ctx context.Context, desired DesiredSubsc
 		return classifySubscription(rsp.HTTPResponse, rsp.Body)
 	}
 	return &PermanentError{Err: fmt.Errorf("unknown subscription step %d", step.kind)}
+}
+
+// createSubscription subscribes the customer to desired's plan, from at, or
+// now when at is zero.
+func (c *client) createSubscription(ctx context.Context, desired DesiredSubscription, at time.Time) (om.Subscription, error) {
+	key := string(desired.CustomerKey)
+	metadata := om.Metadata(desired.Metadata)
+	create := om.PlanSubscriptionCreate{
+		CustomerKey: &key,
+		// Version omitted: OpenMeter subscribes to the version active
+		// now, which avoids racing a concurrent publish.
+		Plan:          om.PlanReferenceInput{Key: desired.PlanKey},
+		Metadata:      &metadata,
+		BillingAnchor: desired.BillingAnchor,
+	}
+	if !at.IsZero() {
+		var timing om.SubscriptionTiming
+		if err := timing.FromSubscriptionTiming1(at); err != nil {
+			return om.Subscription{}, &PermanentError{Err: err}
+		}
+		create.Timing = &timing
+	}
+	var body om.SubscriptionCreate
+	if err := body.FromPlanSubscriptionCreate(create); err != nil {
+		return om.Subscription{}, &PermanentError{Err: err}
+	}
+	rsp, err := c.api.CreateSubscriptionWithResponse(ctx, body)
+	if err != nil {
+		return om.Subscription{}, classify(nil, nil, err)
+	}
+	if err := classifySubscription(rsp.HTTPResponse, rsp.Body); err != nil {
+		return om.Subscription{}, err
+	}
+	if rsp.JSON201 == nil {
+		return om.Subscription{}, &PermanentError{Err: errors.New("create subscription: empty response body")}
+	}
+	return *rsp.JSON201, nil
+}
+
+// startLate moves the customer off step.target onto desired's plan,
+// LateStartLead from now: OpenMeter can only change a subscription at once
+// or on a billing date, so step.target is canceled now and the contract's
+// subscription created to start later. If the create fails, the next pass
+// finds no live subscription and creates it then, as late.
+func (c *client) startLate(ctx context.Context, desired DesiredSubscription, step subscriptionStep, now time.Time) (om.Subscription, error) {
+	var timing om.SubscriptionTiming
+	if err := timing.FromSubscriptionTimingEnum(om.SubscriptionTimingEnumImmediate); err != nil {
+		return om.Subscription{}, &PermanentError{Err: err}
+	}
+	rsp, err := c.api.CancelSubscriptionWithResponse(ctx, step.target.Id, om.CancelSubscriptionJSONRequestBody{Timing: &timing})
+	if err != nil {
+		return om.Subscription{}, classify(nil, nil, err)
+	}
+	if err := classifySubscription(rsp.HTTPResponse, rsp.Body); err != nil {
+		return om.Subscription{}, fmt.Errorf("cancel subscription %s: %w", step.target.Id, err)
+	}
+	ended := now
+	if rsp.JSON200 != nil && rsp.JSON200.ActiveTo != nil && rsp.JSON200.ActiveTo.After(ended) {
+		ended = *rsp.JSON200.ActiveTo
+	}
+	return c.createSubscription(ctx, desired, lateStartTime(ended, desired.LateStartLead))
+}
+
+// lateStartTime is when a contract's subscription starts late: lead after
+// now, on a whole second.
+func lateStartTime(now time.Time, lead time.Duration) time.Time {
+	return now.Add(lead).Truncate(time.Second).Add(time.Second)
 }
 
 // changeSubscriptionV3 moves the subscription onto planKey@version, the
