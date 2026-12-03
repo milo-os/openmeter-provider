@@ -102,7 +102,9 @@ func TestReconcileInvoices_VoidAndReissueInStripe(t *testing.T) {
 	voided.AmountRemaining = 0
 	voided.Metadata = map[string]string{stripe.MetadataOpenMeterInvoiceID: "01ORIGINAL"}
 	replacement := stripeInvoice("in_replacement", stripe.InvoiceStatusOpen, 180000)
-	due := replacement.Created.AddDate(0, 0, 30)
+	// Due a month from now, so it's Open however long after its creation
+	// date the test runs: the phase is worked out against the real clock.
+	due := time.Now().UTC().AddDate(0, 0, 30).Truncate(time.Second)
 	replacement.DueDate = &due
 
 	r, k8s, account, fake := newStripeInvoiceSyncReconciler(t, []om.Invoice{original}, []stripe.Invoice{voided, replacement})
