@@ -398,7 +398,7 @@ func (c *client) applySubscriptionStep(ctx context.Context, desired DesiredSubsc
 	}
 	switch step.kind {
 	case stepCreate:
-		_, err := c.createSubscription(ctx, desired, step.at)
+		_, err := c.createSubscription(ctx, desired, step.at, 0)
 		return err
 
 	case stepDeleteScheduled:
@@ -465,17 +465,19 @@ func (c *client) applySubscriptionStep(ctx context.Context, desired DesiredSubsc
 }
 
 // createSubscription subscribes the customer to desired's plan, from at, or
-// now when at is zero.
-func (c *client) createSubscription(ctx context.Context, desired DesiredSubscription, at time.Time) (om.Subscription, error) {
+// now when at is zero: to its version, or, when version is 0, to the one
+// active now, which avoids racing a concurrent publish.
+func (c *client) createSubscription(ctx context.Context, desired DesiredSubscription, at time.Time, version int) (om.Subscription, error) {
 	key := string(desired.CustomerKey)
 	metadata := om.Metadata(desired.Metadata)
 	create := om.PlanSubscriptionCreate{
-		CustomerKey: &key,
-		// Version omitted: OpenMeter subscribes to the version active
-		// now, which avoids racing a concurrent publish.
+		CustomerKey:   &key,
 		Plan:          om.PlanReferenceInput{Key: desired.PlanKey},
 		Metadata:      &metadata,
 		BillingAnchor: desired.BillingAnchor,
+	}
+	if version > 0 {
+		create.Plan.Version = &version
 	}
 	if !at.IsZero() {
 		var timing om.SubscriptionTiming
@@ -527,32 +529,82 @@ func (c *client) startLate(ctx context.Context, desired DesiredSubscription, ste
 	if rsp.JSON200 != nil && rsp.JSON200.ActiveTo != nil && rsp.JSON200.ActiveTo.After(ended) {
 		ended = *rsp.JSON200.ActiveTo
 	}
-	sub, lateErr := c.createSubscription(ctx, desired, lateStartTime(ended, desired.LateStartLead))
+	sub, lateErr := c.createSubscription(ctx, desired, lateStartTime(ended, desired.LateStartLead), 0)
 	if lateErr == nil {
+		c.leavePlanCopy(ctx, step.target)
 		return sub, nil
 	}
-	if sub, err := c.createSubscription(ctx, desired, time.Time{}); err == nil {
+	if sub, err := c.createSubscription(ctx, desired, time.Time{}, 0); err == nil {
+		c.leavePlanCopy(ctx, step.target)
 		return sub, nil
 	}
-	previous := desired
 	if step.target.Plan == nil {
 		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w", desired.PlanKey, step.target.Id, lateErr)
 	}
-	previous.PlanKey = step.target.Plan.Key
-	previous.BillingAnchor = nil
-	if !step.target.BillingAnchor.IsZero() {
-		anchor := step.target.BillingAnchor
-		previous.BillingAnchor = &anchor
+	restored, err := c.resubscribe(ctx, desired, step.target, now)
+	if err != nil {
+		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w; and back onto plan %s version %d: %w",
+			desired.PlanKey, step.target.Id, lateErr, step.target.Plan.Key, step.target.Plan.Version, err)
 	}
-	if step.target.Metadata != nil {
-		previous.Metadata = *step.target.Metadata
+	return om.Subscription{}, fmt.Errorf("subscribe to plan %s: %w; the customer is back on plan %s version %d (as plan %s) until the next attempt",
+		desired.PlanKey, lateErr, step.target.Plan.Key, step.target.Plan.Version, restored.Plan.Key)
+}
+
+// resubscribe puts the customer back onto previous's exact plan version,
+// with its anchor and metadata, after previous was canceled. OpenMeter only
+// subscribes to a plan's active version, so a version since superseded is
+// copied into a plan of the customer's own, as a bridge plan is (see
+// BridgePlanKey), which the next successful move deletes.
+func (c *client) resubscribe(ctx context.Context, desired DesiredSubscription, previous om.Subscription, now time.Time) (om.Subscription, error) {
+	back := desired
+	back.PlanKey = previous.Plan.Key
+	back.BillingAnchor = nil
+	if !previous.BillingAnchor.IsZero() {
+		anchor := previous.BillingAnchor
+		back.BillingAnchor = &anchor
 	}
-	if _, err := c.createSubscription(ctx, previous, time.Time{}); err != nil {
-		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w; and back onto plan %s: %w",
-			desired.PlanKey, step.target.Id, lateErr, previous.PlanKey, err)
+	if previous.Metadata != nil {
+		back.Metadata = *previous.Metadata
 	}
-	return om.Subscription{}, fmt.Errorf("subscribe to plan %s: %w; the customer is back on plan %s until the next attempt",
-		desired.PlanKey, lateErr, previous.PlanKey)
+	versions, err := c.ListPlanVersions(ctx, previous.Plan.Key)
+	if err != nil {
+		return om.Subscription{}, err
+	}
+	var plan *omv3.BillingPlan
+	for i := range versions {
+		if versions[i].Version == previous.Plan.Version {
+			plan = &versions[i]
+		}
+	}
+	if plan == nil {
+		return om.Subscription{}, &PermanentError{Err: fmt.Errorf("plan %s version %d not found", previous.Plan.Key, previous.Plan.Version)}
+	}
+	if plan.Status == omv3.BillingPlanStatusActive {
+		return c.createSubscription(ctx, back, time.Time{}, plan.Version)
+	}
+	key := BridgePlanKey(plan.Key, desired.CustomerKey, now)
+	if len(key) > maxPlanKeyLength {
+		return om.Subscription{}, &PermanentError{Err: fmt.Errorf("a copy of plan %s would have a key longer than %d characters", plan.Key, maxPlanKeyLength)}
+	}
+	phases, err := copyPhases(plan.Phases)
+	if err != nil {
+		return om.Subscription{}, &PermanentError{Err: err}
+	}
+	copied, err := c.EnsurePlan(ctx, DesiredPlan{Key: key, Name: plan.Name, Currency: plan.Currency, Phases: phases})
+	if err != nil {
+		return om.Subscription{}, fmt.Errorf("copy plan %s version %d: %w", plan.Key, plan.Version, err)
+	}
+	back.PlanKey = copied.Key
+	return c.createSubscription(ctx, back, time.Time{}, copied.Version)
+}
+
+// leavePlanCopy deletes the plan of sub, a subscription just ended, when
+// it's one of the provider's per-customer copies. Best effort: a copy left
+// behind is harmless.
+func (c *client) leavePlanCopy(ctx context.Context, sub om.Subscription) {
+	if onBridge(sub) {
+		_ = c.deleteBridgePlan(ctx, sub.Plan.Key)
+	}
 }
 
 // lateStartTime is when a contract's subscription starts late: lead after

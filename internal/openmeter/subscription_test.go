@@ -211,6 +211,16 @@ func (f *fakeServer) serveSubscriptions(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		plan, ok := f.activePlan(body.Plan.Key)
+		if body.Plan.Version != nil {
+			// A version given must be the active one, as OpenMeter refuses
+			// to subscribe to one archived ("plan p@1 is not active").
+			if v, found := f.planVersion(body.Plan.Key, *body.Plan.Version); found && v.Status != omv3.BillingPlanStatusActive {
+				problem(http.StatusBadRequest, fmt.Sprintf("plan %s@%d is not active", v.Key, v.Version))
+				return true
+			} else if found {
+				plan = v
+			}
+		}
 		if !ok {
 			problem(http.StatusNotFound, "plan not found")
 			return true
@@ -1232,7 +1242,7 @@ func TestEnsureSubscription_LateStart(t *testing.T) {
 			t.Fatalf("subscribe: %v", err)
 		}
 		f.refuseCreates = map[string][]string{"q": {"any", "any"}}
-		if _, err := c.EnsureSubscription(context.Background(), late("q")); err == nil || !strings.Contains(err.Error(), "back on plan p") {
+		if _, err := c.EnsureSubscription(context.Background(), late("q")); err == nil || !strings.Contains(err.Error(), "back on plan p version 1") {
 			t.Fatalf("EnsureSubscription error = %v, want it to say the customer is back on p", err)
 		}
 		var live []om.Subscription
@@ -1249,6 +1259,55 @@ func TestEnsureSubscription_LateStart(t *testing.T) {
 		state, err := c.EnsureSubscription(context.Background(), late("q"))
 		if err != nil || state.Current.Plan.Key != "q" {
 			t.Errorf("second attempt: %+v, %v; want onto q", state.Current, err)
+		}
+	})
+
+	t.Run("back on the previous plan's own version when a later one is active", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		v1Rates := []omv3.BillingPlanPhase{{Key: "default", Name: "default", RateCards: []omv3.BillingRateCard{{Key: "requests", Name: "Requests v1"}}}}
+		for id, plan := range f.plans {
+			if plan.Key == "p" {
+				plan.Phases = v1Rates
+				f.plans[id] = plan
+			}
+		}
+		if _, err := c.EnsureSubscription(context.Background(), desiredSub("p")); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		// v2, with other prices, is published while the customer is on v1.
+		f.publishPlanVersion("p", 2)
+		f.refuseCreates = map[string][]string{"q": {"any", "any"}}
+		if _, err := c.EnsureSubscription(context.Background(), late("q")); err == nil || !strings.Contains(err.Error(), "back on plan p version 1") {
+			t.Fatalf("EnsureSubscription error = %v, want it back on p version 1", err)
+		}
+		var live []om.Subscription
+		for _, sub := range f.subscriptions {
+			if sub.Status != om.SubscriptionStatusInactive {
+				live = append(live, sub)
+			}
+		}
+		if len(live) != 1 {
+			t.Fatalf("live subscriptions %+v, want one", live)
+		}
+		base, ok := BridgedPlanKey(live[0].Plan.Key)
+		if !ok || base != "p" {
+			t.Fatalf("restored onto plan %s, want the customer's own copy of p version 1, not p version 2", live[0].Plan.Key)
+		}
+		copied, ok := f.activePlan(live[0].Plan.Key)
+		if !ok || len(copied.Phases) != 1 || copied.Phases[0].RateCards[0].Name != "Requests v1" {
+			t.Errorf("restored plan = %+v, want v1's rates", copied)
+		}
+
+		// The next attempt moves the customer onto q, and the copy goes.
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil || state.Current.Plan.Key != "q" {
+			t.Fatalf("second attempt: %+v, %v; want onto q", state.Current, err)
+		}
+		if _, ok := f.activePlan(live[0].Plan.Key); ok {
+			t.Errorf("the copy of p version 1, %s, is still there", live[0].Plan.Key)
 		}
 	})
 
