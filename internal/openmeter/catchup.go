@@ -92,7 +92,7 @@ func (c *client) SubscriptionFeeLines(ctx context.Context, customerID CustomerID
 	var out []FeeLineRef
 	for _, inv := range invoices {
 		for _, line := range LineItems(inv) {
-			if line.Subscription == nil || line.Subscription.Subscription.Id != subscriptionID || !isFlatFee(line) {
+			if !lineOnSubscription(line, subscriptionID) || !isFlatFee(line) {
 				continue
 			}
 			out = append(out, FeeLineRef{Line: line, InvoiceID: inv.Id, InvoiceStatus: inv.Status})
@@ -113,7 +113,7 @@ func (c *client) OtherFeeLines(ctx context.Context, customerID CustomerID, subsc
 	var out []om.InvoiceLine
 	for _, inv := range invoices {
 		for _, line := range LineItems(inv) {
-			if line.Subscription == nil || line.Subscription.Subscription.Id == subscriptionID || !isFlatFee(line) ||
+			if line.Subscription == nil || lineOnSubscription(line, subscriptionID) || !isFlatFee(line) ||
 				!line.Period.From.Before(to) || !line.Period.To.After(from) {
 				continue
 			}
@@ -130,6 +130,17 @@ func (c *client) OtherFeeLines(ctx context.Context, customerID CustomerID, subsc
 func mustBeZero(amount string) bool {
 	zero, err := IsZeroDecimal(amount)
 	return err != nil || zero
+}
+
+// lineOnSubscription reports whether line is one of subscriptionID's.
+// OpenMeter (v1.0.0-beta.236) labels the ids in a line's subscription
+// reference wrongly: the subscription's own id comes back as the item's,
+// verified against a live instance. Any of the three matching will do, as
+// ids are unique.
+func lineOnSubscription(line om.InvoiceLine, subscriptionID string) bool {
+	ref := line.Subscription
+	return ref != nil && subscriptionID != "" &&
+		(ref.Subscription.Id == subscriptionID || ref.Item.Id == subscriptionID || ref.Phase.Id == subscriptionID)
 }
 
 // FindCatchUpLine finds the catch-up line with uid on the customer's

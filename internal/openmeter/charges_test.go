@@ -308,9 +308,10 @@ func TestCatchUpLines(t *testing.T) {
 	if err := price.FromFlatPriceWithPaymentTerm(om.FlatPriceWithPaymentTerm{Type: om.FlatPriceWithPaymentTermTypeFlat, Amount: "2723.81"}); err != nil {
 		t.Fatal(err)
 	}
+	// OpenMeter returns the subscription's id as the item's.
 	feeLine := func(id, sub string) om.InvoiceLine {
-		return om.InvoiceLine{Id: id, Price: &price,
-			Subscription: &om.InvoiceLineSubscriptionReference{Subscription: om.IDResource{Id: sub}}}
+		return om.InvoiceLine{Id: id, Price: &price, Period: om.Period{From: from, To: started},
+			Subscription: &om.InvoiceLineSubscriptionReference{Item: om.IDResource{Id: sub}, Subscription: om.IDResource{Id: "item-of-" + sub}}}
 	}
 	s.add(om.Invoice{Id: "inv-1", Status: om.InvoiceStatusIssued, Lines: &[]om.InvoiceLine{feeLine("fee-1", "sub-2"), feeLine("fee-0", "sub-1")}})
 	lines, err := c.SubscriptionFeeLines(ctx, "cust", "sub-2")
@@ -319,5 +320,9 @@ func TestCatchUpLines(t *testing.T) {
 	}
 	if amount, err := FlatFeeLineAmount(lines[0].Line); err != nil || amount != "2723.81" {
 		t.Errorf("FlatFeeLineAmount = %s, %v", amount, err)
+	}
+	other, err := c.OtherFeeLines(ctx, "cust", "sub-2", from, started)
+	if err != nil || len(other) != 1 || other[0].Id != "fee-0" {
+		t.Errorf("OtherFeeLines = %+v, %v; want sub-1's line alone", other, err)
 	}
 }
