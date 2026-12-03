@@ -22,7 +22,6 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
@@ -237,7 +236,10 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 	if held != "" {
 		return heldInvoice(held)
 	}
-	daysUntilDue := r.invoiceDaysUntilDue(ctx, account, inv, dues)
+	daysUntilDue, held := invoiceDaysUntilDue(dues)
+	if held != "" {
+		return heldInvoice(held)
+	}
 
 	key := types.NamespacedName{Namespace: account.Namespace, Name: stripeInvoiceNameFor(inv.Id)}
 	var si stripev1alpha1.StripeInvoice
@@ -406,25 +408,6 @@ func (r *BillingAccountReconciler) deleteEmptyInvoice(ctx context.Context, accou
 	}
 	r.event(account, "Normal", EventReasonInvoiceWriter, "Deleted OpenMeter invoice %s: it has nothing to bill", inv.Id)
 	return nil
-}
-
-// invoiceDaysUntilDue is the StripeInvoice's due days from its charges'
-// (see chargesDaysUntilDue), logging, once, charges that disagree.
-func (r *BillingAccountReconciler) invoiceDaysUntilDue(ctx context.Context, account *billingv1alpha1.BillingAccount, inv om.Invoice, dues []chargeDueDays) *int32 {
-	days, differ := chargesDaysUntilDue(dues)
-	if differ {
-		given := make([]string, 0, len(dues))
-		for _, d := range dues {
-			given = append(given, fmt.Sprintf("%s: %d", d.charge, d.days))
-		}
-		msg := strings.Join(given, ", ")
-		key := noticePrefix(client.ObjectKeyFromObject(account)) + "InvoiceWriterDueDays/" + inv.Id
-		if r.notices.changed(key, msg) {
-			log.FromContext(ctx).Info("Charges on one invoice give different due days; using the smallest",
-				"invoice", inv.Id, "daysUntilDue", *days, "charges", msg)
-		}
-	}
-	return days
 }
 
 // dueDaysDropped holds the invoice when the API server didn't keep the due

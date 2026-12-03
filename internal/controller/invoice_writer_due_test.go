@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -53,6 +54,20 @@ func (h *writerHarness) addCharge(t *testing.T, inv *om.Invoice, days *int32) {
 	inv.Totals.Amount = "450"
 }
 
+// chargesOnly is writerInvoice with only its staff charge, as an invoice
+// for charges invoiced now is: no usage or fees.
+func chargesOnly(inv om.Invoice) om.Invoice {
+	var lines []om.InvoiceLine
+	for _, l := range *inv.Lines {
+		if lineMetadata(l.Metadata)[openmeter.ChargeMetadataKey] != "" {
+			lines = append(lines, l)
+		}
+	}
+	inv.Lines = &lines
+	inv.Totals = om.InvoiceTotals{Amount: "100", DiscountsTotal: "0"}
+	return inv
+}
+
 func TestInvoiceWriter_LeavesTheDueDaysToTheAccountWhenNoChargeSetsThem(t *testing.T) {
 	h := newWriterHarness(t)
 	h.omc.invoices = []om.Invoice{writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing)}
@@ -72,14 +87,14 @@ func TestInvoiceWriter_GivesTheInvoiceItsChargesDueDays(t *testing.T) {
 		c.Spec.DaysUntilDue = ptr.To(int32(14))
 		c.Spec.PricingUnit = "hr"
 	})
-	h.omc.invoices = []om.Invoice{writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing)}
+	h.omc.invoices = []om.Invoice{chargesOnly(writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing))}
 	h.run(t)
 
 	si := h.stripeInvoice(t)
 	if si.Spec.DaysUntilDue == nil || *si.Spec.DaysUntilDue != 14 {
 		t.Fatalf("daysUntilDue = %v, want 14", si.Spec.DaysUntilDue)
 	}
-	if got := si.Spec.Lines[2].Metadata[lineMetadataPricingUnit]; got != "hr" {
+	if got := si.Spec.Lines[0].Metadata[lineMetadataPricingUnit]; got != "hr" {
 		t.Errorf("charge line pricing_unit = %q, want hr", got)
 	}
 
@@ -99,9 +114,9 @@ func TestInvoiceWriter_GivesTheInvoiceItsChargesDueDays(t *testing.T) {
 	}
 
 	// Written and issued: finalized with them.
-	h.stripeProviderSyncs(t, "430.00", "33.00")
+	h.stripeProviderSyncs(t, "100.00", "0.00")
 	h.run(t)
-	h.omc.invoices = []om.Invoice{writerInvoice(openmeter.InvoiceExtendedStatusIssuingSyncing)}
+	h.omc.invoices = []om.Invoice{chargesOnly(writerInvoice(openmeter.InvoiceExtendedStatusIssuingSyncing))}
 	h.run(t)
 	si = h.stripeInvoice(t)
 	if !si.Spec.Finalize || si.Spec.DaysUntilDue == nil || *si.Spec.DaysUntilDue != 7 {
@@ -119,40 +134,103 @@ func TestInvoiceWriter_GivesTheInvoiceItsChargesDueDays(t *testing.T) {
 	}
 }
 
-func TestInvoiceWriter_UsesTheSmallestDueDaysWhenChargesDisagree(t *testing.T) {
+func TestInvoiceWriter_HoldsAnInvoiceWhoseChargesDisagreeOnTheDueDate(t *testing.T) {
 	h := newWriterHarness(t)
 	h.setCharge(t, func(c *billingv1alpha1.Charge) { c.Spec.DaysUntilDue = ptr.To(int32(30)) })
-	inv := writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing)
+	inv := chargesOnly(writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing))
 	h.addCharge(t, &inv, ptr.To(int32(14)))
+	inv.Totals.Amount = "120"
 	h.omc.invoices = []om.Invoice{inv}
 	h.run(t)
 
-	si := h.stripeInvoice(t)
-	if si.Spec.DaysUntilDue == nil || *si.Spec.DaysUntilDue != 14 {
-		t.Fatalf("daysUntilDue = %v, want the smaller, 14", si.Spec.DaysUntilDue)
+	var si stripev1alpha1.StripeInvoice
+	err := h.k8s.Get(context.Background(), types.NamespacedName{Namespace: "org-a", Name: "openmeter-01invoice"}, &si)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("StripeInvoice written (err %v, spec %+v); want the invoice held", err, si.Spec)
 	}
-	version := si.ResourceVersion
-	h.run(t)
-	if h.stripeInvoice(t).ResourceVersion != version {
-		t.Error("StripeInvoice rewritten on an unchanged pass")
+	ev := drainEvents(h.rec)
+	for _, want := range []string{"charge org-a/remote-hands is due in 30 days", "charge org-a/cabling is due in 14 days", "correct the charges"} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("events = %q, want %q", ev, want)
+		}
+	}
+	if len(h.omc.issued) > 0 {
+		t.Errorf("issued = %v, want nothing issued", h.omc.issued)
 	}
 }
 
-func TestChargesDaysUntilDue(t *testing.T) {
+func TestInvoiceWriter_DoesntFinalizeAnInvoiceOnceItsChargesDisagree(t *testing.T) {
+	h := newWriterHarness(t)
+	h.setCharge(t, func(c *billingv1alpha1.Charge) { c.Spec.DaysUntilDue = ptr.To(int32(14)) })
+	inv := chargesOnly(writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing))
+	h.addCharge(t, &inv, ptr.To(int32(14)))
+	inv.Totals.Amount = "120"
+	h.omc.invoices = []om.Invoice{inv}
+	h.run(t)
+	if si := h.stripeInvoice(t); si.Spec.DaysUntilDue == nil || *si.Spec.DaysUntilDue != 14 {
+		t.Fatalf("daysUntilDue = %v, want 14 from both charges", si.Spec.DaysUntilDue)
+	}
+	h.stripeProviderSyncs(t, "120.00", "0.00")
+	h.run(t)
+	_ = drainEvents(h.rec)
+
+	// One charge now says 30 days: the invoice is held, not finalized at
+	// either.
+	h.setCharge(t, func(c *billingv1alpha1.Charge) { c.Spec.DaysUntilDue = ptr.To(int32(30)) })
+	issuing := inv
+	issuing.Status = om.InvoiceStatus(strings.Split(openmeter.InvoiceExtendedStatusIssuingSyncing, ".")[0])
+	issuing.StatusDetails = om.InvoiceStatusDetails{ExtendedStatus: openmeter.InvoiceExtendedStatusIssuingSyncing}
+	h.omc.invoices = []om.Invoice{issuing}
+	h.run(t)
+
+	si := h.stripeInvoice(t)
+	if si.Spec.Finalize {
+		t.Error("StripeInvoice marked to finalize; want it held")
+	}
+	if *si.Spec.DaysUntilDue != 14 {
+		t.Errorf("daysUntilDue = %d, want 14 left as written", *si.Spec.DaysUntilDue)
+	}
+	if ev := drainEvents(h.rec); !strings.Contains(ev, "charge org-a/remote-hands is due in 30 days") ||
+		!strings.Contains(ev, "charge org-a/cabling is due in 14 days") {
+		t.Errorf("events = %q, want the invoice held, naming each charge's due date", ev)
+	}
+}
+
+func TestInvoiceWriter_HoldsAnInvoiceWhoseChargeIsDueBeforeItsOtherLines(t *testing.T) {
+	h := newWriterHarness(t)
+	h.setCharge(t, func(c *billingv1alpha1.Charge) { c.Spec.DaysUntilDue = ptr.To(int32(14)) })
+	h.omc.invoices = []om.Invoice{writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing)}
+	h.run(t)
+
+	var si stripev1alpha1.StripeInvoice
+	if err := h.k8s.Get(context.Background(), types.NamespacedName{Namespace: "org-a", Name: "openmeter-01invoice"}, &si); !apierrors.IsNotFound(err) {
+		t.Fatalf("StripeInvoice written (err %v); want the invoice held", err)
+	}
+	if ev := drainEvents(h.rec); !strings.Contains(ev, "line 01LINERACK (Rack) is due by the account's payment terms") {
+		t.Errorf("events = %q, want the rack line named", ev)
+	}
+}
+
+func TestInvoiceDaysUntilDue(t *testing.T) {
+	terms := lineDueDays{line: "line 01USAGE (Usage)"}
+	due := func(name string, days int32) lineDueDays { return lineDueDays{line: "charge " + name, days: ptr.To(days)} }
 	for _, tt := range []struct {
-		name   string
-		dues   []chargeDueDays
-		want   *int32
-		differ bool
+		name string
+		dues []lineDueDays
+		want *int32
+		held bool
 	}{
 		{"none", nil, nil, false},
-		{"one", []chargeDueDays{{"a", 14}}, ptr.To(int32(14)), false},
-		{"agreeing", []chargeDueDays{{"a", 14}, {"b", 14}}, ptr.To(int32(14)), false},
-		{"disagreeing", []chargeDueDays{{"a", 30}, {"b", 7}, {"c", 14}}, ptr.To(int32(7)), true},
+		{"by the payment terms", []lineDueDays{terms}, nil, false},
+		{"one", []lineDueDays{due("a", 14)}, ptr.To(int32(14)), false},
+		{"agreeing", []lineDueDays{due("a", 14), due("b", 14)}, ptr.To(int32(14)), false},
+		{"disagreeing", []lineDueDays{due("a", 30), due("b", 7)}, nil, true},
+		{"a charge and the payment terms", []lineDueDays{due("a", 14), terms}, nil, true},
+		{"the payment terms and a charge", []lineDueDays{terms, due("a", 14)}, nil, true},
 	} {
-		got, differ := chargesDaysUntilDue(tt.dues)
-		if !ptr.Equal(got, tt.want) || differ != tt.differ {
-			t.Errorf("%s: got %v, %v; want %v, %v", tt.name, ptr.Deref(got, 0), differ, ptr.Deref(tt.want, 0), tt.differ)
+		got, held := invoiceDaysUntilDue(tt.dues)
+		if !ptr.Equal(got, tt.want) || (held != "") != tt.held {
+			t.Errorf("%s: got %v, %q; want %v, held %v", tt.name, ptr.Deref(got, 0), held, ptr.Deref(tt.want, 0), tt.held)
 		}
 	}
 }

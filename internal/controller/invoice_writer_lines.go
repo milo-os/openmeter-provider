@@ -35,17 +35,17 @@ const maxStripeInvoiceLines = 250
 //     Stripe line from the Charge: its description, pricing (or the custom
 //     charge pricing), quantity, unit price, tax, discount and note.
 //
-// It also returns the due days of each charge that sets its own (see
-// chargesDaysUntilDue).
+// It also returns when each line says payment is due (see
+// invoiceDaysUntilDue).
 //
 // A detailed line with nothing to bill is left off. When a line can't be
 // built, held says why: the invoice waits until someone looks.
-func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv om.Invoice, supplyDates map[string]billingv1alpha1.ServicePeriod) ([]stripev1alpha1.StripeInvoiceLine, []chargeDueDays, string, error) {
+func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv om.Invoice, supplyDates map[string]billingv1alpha1.ServicePeriod) ([]stripev1alpha1.StripeInvoiceLine, []lineDueDays, string, error) {
 	if inv.Lines == nil {
 		return nil, nil, "OpenMeter returned it without its lines", nil
 	}
 	var out []stripev1alpha1.StripeInvoiceLine
-	var dues []chargeDueDays
+	var dues []lineDueDays
 	for _, line := range *inv.Lines {
 		if line.DeletedAt != nil || line.Status != om.InvoiceLineStatusValid {
 			continue
@@ -56,9 +56,7 @@ func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv o
 				return nil, nil, held, err
 			}
 			out = append(out, l)
-			if days != nil {
-				dues = append(dues, chargeDueDays{charge: ref, days: *days})
-			}
+			dues = append(dues, lineDueDays{line: "charge " + ref, days: days})
 			continue
 		}
 		lines, held := usageWriterLines(line, supplyDates)
@@ -66,6 +64,9 @@ func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv o
 			return nil, nil, held, nil
 		}
 		out = append(out, lines...)
+		if len(lines) > 0 {
+			dues = append(dues, lineDueDays{line: fmt.Sprintf("line %s (%s)", line.Id, line.Name)})
+		}
 	}
 	if len(out) > maxStripeInvoiceLines {
 		return nil, nil, fmt.Sprintf("it has %d lines to bill, more than a StripeInvoice takes (%d)", len(out), maxStripeInvoiceLines), nil
@@ -73,31 +74,43 @@ func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv o
 	return out, dues, "", nil
 }
 
-// chargeDueDays is a charge on the invoice that sets its own due days
-// (spec.daysUntilDue).
-type chargeDueDays struct {
-	charge string
-	days   int32
+// lineDueDays is when one line on the invoice says payment is due: a
+// charge's own spec.daysUntilDue, or nil for the account's payment terms,
+// as every other line is.
+type lineDueDays struct {
+	line string
+	days *int32
 }
 
-// chargesDaysUntilDue is the StripeInvoice's spec.daysUntilDue from the
-// due days its charges set: nil when none does. Billing has every charge
-// invoiced together give the same days; if they don't, the smallest is
-// used, so the customer is never given longer than a charge allows, and
-// differ is true.
-func chargesDaysUntilDue(dues []chargeDueDays) (days *int32, differ bool) {
+// invoiceDaysUntilDue is the StripeInvoice's spec.daysUntilDue from its
+// lines: nil when none sets its own, so the account's net days apply, or
+// the days every line gives. When the lines don't agree, held names each
+// line's due date and the invoice waits: billing has the charges invoiced
+// together give the same days, and choosing one would ask the customer to
+// pay some of them earlier, or later, than staff set.
+func invoiceDaysUntilDue(dues []lineDueDays) (days *int32, held string) {
+	agree := true
 	for _, d := range dues {
-		switch {
-		case days == nil:
-			days = ptr.To(d.days)
-		case d.days != *days:
-			differ = true
-			if d.days < *days {
-				*days = d.days
-			}
+		if d.days != nil {
+			days = d.days
+		}
+		if !ptr.Equal(d.days, dues[0].days) {
+			agree = false
 		}
 	}
-	return days, differ
+	if days == nil || agree {
+		return days, ""
+	}
+	given := make([]string, 0, len(dues))
+	for _, d := range dues {
+		when := "by the account's payment terms"
+		if d.days != nil {
+			when = fmt.Sprintf("in %d days", *d.days)
+		}
+		given = append(given, d.line+" is due "+when)
+	}
+	return nil, "its lines don't agree on when payment is due (" + strings.Join(given, "; ") +
+		"); correct the charges so they all give the same daysUntilDue"
 }
 
 // usageWriterLines builds the Stripe lines for one of the account's

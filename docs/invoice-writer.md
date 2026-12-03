@@ -141,10 +141,17 @@ A charge invoiced now can set `spec.daysUntilDue`, its own due date in
 place of the account's payment-terms net days. When charges on a real
 invoice (`purpose: Invoice`, never a preview) set it, the provider puts it
 on the `StripeInvoice` as `spec.daysUntilDue`, and stripe-provider gives
-the sent invoice that many days to pay. Billing has every charge invoiced
-together give the same days. If they don't, the provider uses the smallest
-and logs the charges' days once. With none set it's left out, and the
-account's net days apply.
+the sent invoice that many days to pay. With none set it's left out, and
+the account's net days apply.
+
+Every line on the invoice has to agree. Billing has the charges invoiced
+together give the same days, and only lets a charge invoiced now, on an
+invoice of its own, set them. If the lines still disagree (two charges with
+different days, or a charge with its own days beside lines due by the
+account's payment terms), the provider doesn't pick one: choosing either
+would ask the customer to pay some lines earlier, or later, than staff set.
+The invoice is held, unwritten or unfinalized, with an event naming each
+line's due date, until the charges are corrected.
 
 The days are written with the lines, before the invoice is marked to
 finalize. A change to them afterwards holds the invoice, as a change to
