@@ -582,10 +582,7 @@ func (c *client) resubscribe(ctx context.Context, desired DesiredSubscription, p
 	if plan.Status == omv3.BillingPlanStatusActive {
 		return c.createSubscription(ctx, back, time.Time{}, plan.Version)
 	}
-	key := BridgePlanKey(plan.Key, desired.CustomerKey, now)
-	if len(key) > maxPlanKeyLength {
-		return om.Subscription{}, &PermanentError{Err: fmt.Errorf("a copy of plan %s would have a key longer than %d characters", plan.Key, maxPlanKeyLength)}
-	}
+	key := planCopyKey(plan.Key, desired.CustomerKey, now)
 	phases, err := copyPhases(plan.Phases)
 	if err != nil {
 		return om.Subscription{}, &PermanentError{Err: err}
@@ -596,6 +593,19 @@ func (c *client) resubscribe(ctx context.Context, desired DesiredSubscription, p
 	}
 	back.PlanKey = copied.Key
 	return c.createSubscription(ctx, back, time.Time{}, copied.Version)
+}
+
+// planCopyKey is the key of the customer's own copy of planKey, made at
+// now: BridgePlanKey's, with as much of planKey as fits OpenMeter's limit
+// on a key, so a copy can always be made. A copy of a plan with a long key
+// is then still recognised as a bridge plan, and deleted as one, though
+// not as a bridge of planKey itself.
+func planCopyKey(planKey string, customer CustomerKey, now time.Time) string {
+	key := BridgePlanKey(planKey, customer, now)
+	if over := len(key) - maxPlanKeyLength; over > 0 {
+		key = BridgePlanKey(strings.TrimRight(planKey[:len(planKey)-over], "_"), customer, now)
+	}
+	return key
 }
 
 // leavePlanCopy deletes the plan of sub, a subscription just ended, when

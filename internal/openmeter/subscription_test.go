@@ -1311,6 +1311,31 @@ func TestEnsureSubscription_LateStart(t *testing.T) {
 		}
 	})
 
+	t.Run("back on a copy of a superseded version whatever the length of its plan's key", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		long := strings.Repeat("k", maxPlanKeyLength-1)
+		f.seedPlanVersion(long, 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		if _, err := c.EnsureSubscription(context.Background(), desiredSub(long)); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		f.publishPlanVersion(long, 2)
+		f.refuseCreates = map[string][]string{"q": {"any", "any"}}
+		if _, err := c.EnsureSubscription(context.Background(), late("q")); err == nil || !strings.Contains(err.Error(), "version 1") {
+			t.Fatalf("EnsureSubscription error = %v, want the customer back on version 1", err)
+		}
+		var live []om.Subscription
+		for _, sub := range f.subscriptions {
+			if sub.Status != om.SubscriptionStatusInactive {
+				live = append(live, sub)
+			}
+		}
+		if len(live) != 1 || len(live[0].Plan.Key) > maxPlanKeyLength || !onBridge(live[0]) {
+			t.Fatalf("live subscriptions %+v, want one on a copy with a key of at most %d characters", live, maxPlanKeyLength)
+		}
+	})
+
 	t.Run("changed at once when the account can't pay", func(t *testing.T) {
 		c, f := newTestClient(t)
 		f.seedCustomer("cust")
