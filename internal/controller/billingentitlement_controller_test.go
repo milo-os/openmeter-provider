@@ -1162,7 +1162,9 @@ func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
 		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
 		res := reconcileEntitlement(t, r, testBEName)
 		be, _ := getEntitlement(t, r, testBEName)
-		if len(omc.invoiced) != 1 || be.Annotations[ContractCatchUpAnnotation] != "sub-2;invoiced" || res.RequeueAfter != contractCatchUpArrearsPoll {
+		// Looked at again by the hourly look or the resync, whichever is first.
+		if len(omc.invoiced) != 1 || be.Annotations[ContractCatchUpAnnotation] != "sub-2;invoiced" ||
+			res.RequeueAfter != min(contractCatchUpArrearsPoll, subscriptionResyncAfter) {
 			t.Fatalf("invoiced %v, %s %q, requeue %v; want the first charges invoiced and the audit fee waiting",
 				omc.invoiced, ContractCatchUpAnnotation, be.Annotations[ContractCatchUpAnnotation], res.RequeueAfter)
 		}
