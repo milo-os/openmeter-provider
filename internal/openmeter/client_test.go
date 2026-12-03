@@ -56,6 +56,9 @@ type fakeServer struct {
 	// 400: once per entry, scheduled (timed later) creates only when the
 	// value is "scheduled", any create when it's "any".
 	refuseCreates map[string][]string
+	// refuseChanges makes changing a subscription onto a plan key fail with
+	// a 400, that many times.
+	refuseChanges map[string]int
 	// subscriptionSeq generates subscription ids and orders creation.
 	subscriptionSeq int
 	// subscriptionWrites counts every subscription mutation; v3Changes

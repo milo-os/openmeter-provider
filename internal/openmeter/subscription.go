@@ -783,11 +783,13 @@ func (c *client) inAdvanceFeeMonths(ctx context.Context, sub om.Subscription) (i
 
 // planInAdvanceFeeMonths is inAdvanceFeeMonths for a plan already read.
 // billsInAdvance reports whether the subscription's plan charges any fee in
-// advance: a one-time fee, or a recurring one billed in advance. A plan that
-// can't be found counts as charging one, the safe answer for its caller.
+// advance: a one-time fee, or a recurring one billed in advance. A
+// subscription without a plan, or whose plan can't be found, counts as
+// charging one: the safe answer for its caller, which then changes it at
+// once rather than cancel what it couldn't put back.
 func (c *client) billsInAdvance(ctx context.Context, sub om.Subscription) (bool, error) {
 	if sub.Plan == nil || sub.Plan.Key == "" {
-		return false, nil
+		return true, nil
 	}
 	versions, err := c.ListPlanVersions(ctx, sub.Plan.Key)
 	if err != nil {

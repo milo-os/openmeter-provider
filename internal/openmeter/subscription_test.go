@@ -315,6 +315,11 @@ func (f *fakeServer) serveSubscriptions(w http.ResponseWriter, r *http.Request) 
 			problem(http.StatusBadRequest, "bad body")
 			return true
 		}
+		if f.refuseChanges[body.Plan.Key] > 0 {
+			f.refuseChanges[body.Plan.Key]--
+			problem(http.StatusBadRequest, "plan refused")
+			return true
+		}
 		plan, ok := f.activePlan(body.Plan.Key)
 		if !ok {
 			problem(http.StatusBadRequest, "plan is not active")
@@ -1373,6 +1378,35 @@ func TestEnsureSubscription_LateStart(t *testing.T) {
 		}
 		if onP != 1 {
 			t.Errorf("%d subscriptions on p, want only the original %s: none started again to charge its quarter twice", onP, old.Current.Id)
+		}
+	})
+
+	t.Run("changed at once from a subscription with no plan, and left active when that's refused", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		old, err := c.EnsureSubscription(context.Background(), desiredSub("p"))
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		// A subscription made in OpenMeter without a plan: there'd be
+		// nothing to put the customer back on.
+		custom := f.subscriptions[old.Current.Id]
+		custom.Plan = nil
+		f.subscriptions[custom.Id] = custom
+
+		f.refuseChanges = map[string]int{"q": 1}
+		if _, err := c.EnsureSubscription(context.Background(), late("q")); err == nil {
+			t.Fatal("EnsureSubscription succeeded, want the refused change's error")
+		}
+		if got := f.subscriptions[custom.Id]; got.Status != om.SubscriptionStatusActive || got.ActiveTo != nil {
+			t.Errorf("subscription %s, ends %v; want it left active", got.Status, got.ActiveTo)
+		}
+
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil || state.Current.Plan.Key != "q" || state.Current.Status != om.SubscriptionStatusActive {
+			t.Errorf("second attempt: %+v, %v; want an immediate change onto q", state.Current, err)
 		}
 	})
 
