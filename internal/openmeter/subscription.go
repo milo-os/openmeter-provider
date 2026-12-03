@@ -107,7 +107,8 @@ type DesiredSubscription struct {
 	// line for the days before it (see catchup.go), which OpenMeter then
 	// invoices with the fees' first period. An account on another
 	// subscription has it canceled now, and isn't subscribed in between;
-	// unless it can't pay (PaymentNotReady), when it's changed at once.
+	// unless it can't pay (PaymentNotReady), or that subscription's plan
+	// bills fees in advance, when it's changed at once.
 	LateStartLead time.Duration
 	// PaymentNotReady says the account has no way to pay yet: no usable
 	// default payment method and no payment terms. EnsureSubscription then
@@ -360,6 +361,17 @@ func (c *client) EnsureSubscription(ctx context.Context, desired DesiredSubscrip
 			case step.kind == stepCreate:
 				step.at = lateStartTime(now, desired.LateStartLead)
 			case step.kind == stepChange && desired.MoveAnchor && !desired.PaymentNotReady:
+				// A plan that bills fees in advance already charged the days
+				// a catch-up would (and billing refuses a contract starting
+				// in the past over it), and a subscription put back onto it
+				// would charge them again: changed at once instead.
+				inAdvance, err := c.billsInAdvance(ctx, step.target)
+				if err != nil {
+					return SubscriptionState{}, fmt.Errorf("read the current plan's fees: %w", err)
+				}
+				if inAdvance {
+					break
+				}
 				sub, err := c.startLate(ctx, desired, step, now)
 				if err != nil {
 					return SubscriptionState{}, fmt.Errorf("start the contract's subscription: %w", err)
@@ -770,6 +782,38 @@ func (c *client) inAdvanceFeeMonths(ctx context.Context, sub om.Subscription) (i
 }
 
 // planInAdvanceFeeMonths is inAdvanceFeeMonths for a plan already read.
+// billsInAdvance reports whether the subscription's plan charges any fee in
+// advance: a one-time fee, or a recurring one billed in advance. A plan that
+// can't be found counts as charging one, the safe answer for its caller.
+func (c *client) billsInAdvance(ctx context.Context, sub om.Subscription) (bool, error) {
+	if sub.Plan == nil || sub.Plan.Key == "" {
+		return false, nil
+	}
+	versions, err := c.ListPlanVersions(ctx, sub.Plan.Key)
+	if err != nil {
+		return false, err
+	}
+	for _, plan := range versions {
+		if plan.Version == sub.Plan.Version {
+			return planBillsInAdvance(plan), nil
+		}
+	}
+	return true, nil
+}
+
+// planBillsInAdvance reports whether plan has a rate card billed in
+// advance: a one-time fee, or a recurring one billed in advance.
+func planBillsInAdvance(plan omv3.BillingPlan) bool {
+	for _, phase := range plan.Phases {
+		for _, card := range phase.RateCards {
+			if card.PaymentTerm != nil && *card.PaymentTerm == omv3.BillingPricePaymentTermInAdvance {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func planInAdvanceFeeMonths(plan omv3.BillingPlan) int {
 	longest := 1
 	for _, phase := range plan.Phases {

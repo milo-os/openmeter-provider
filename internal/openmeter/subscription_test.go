@@ -1336,6 +1336,46 @@ func TestEnsureSubscription_LateStart(t *testing.T) {
 		}
 	})
 
+	t.Run("changed at once from a plan that bills a quarterly fee in advance", func(t *testing.T) {
+		c, f := newTestClient(t)
+		f.seedCustomer("cust")
+		f.seedPlanVersion("p", 1, omv3.BillingPlanStatusActive)
+		f.seedPlanVersion("q", 1, omv3.BillingPlanStatusActive)
+		inAdvance, quarterly := omv3.BillingPricePaymentTermInAdvance, "P3M"
+		for id, plan := range f.plans {
+			if plan.Key == "p" {
+				plan.Phases = []omv3.BillingPlanPhase{{Key: "default", Name: "default", RateCards: []omv3.BillingRateCard{{
+					Key: "support", Name: "Support", PaymentTerm: &inAdvance, BillingCadence: &quarterly,
+				}}}}
+				f.plans[id] = plan
+			}
+		}
+		old, err := c.EnsureSubscription(context.Background(), desiredSub("p"))
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		// The quarter's support fee is invoiced when p starts. If the move
+		// onto q went the cancel-and-schedule way and q were refused, p
+		// would be subscribed afresh, and its quarter charged again.
+		f.refuseCreates = map[string][]string{"q": {"any", "any"}}
+		state, err := c.EnsureSubscription(context.Background(), late("q"))
+		if err != nil {
+			t.Fatalf("move onto q: %v", err)
+		}
+		if state.Current.Plan.Key != "q" || state.Current.Status != om.SubscriptionStatusActive {
+			t.Errorf("state = %+v, want an immediate change onto q", state.Current)
+		}
+		onP := 0
+		for _, sub := range f.subscriptions {
+			if sub.Plan != nil && sub.Plan.Key == "p" {
+				onP++
+			}
+		}
+		if onP != 1 {
+			t.Errorf("%d subscriptions on p, want only the original %s: none started again to charge its quarter twice", onP, old.Current.Id)
+		}
+	})
+
 	t.Run("changed at once when the account can't pay", func(t *testing.T) {
 		c, f := newTestClient(t)
 		f.seedCustomer("cust")
