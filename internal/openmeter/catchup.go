@@ -214,9 +214,32 @@ func (c *client) CreateCatchUpLine(ctx context.Context, customerID CustomerID, l
 	}, nil
 }
 
-// recentInvoicesWithLines lists the customer's newest invoices, the
-// gathering one among them, with their lines.
+// recentInvoicesWithLines lists the customer's newest invoices and its
+// gathering invoices, however old, with their lines.
 func (c *client) recentInvoicesWithLines(ctx context.Context, customerID CustomerID) ([]om.Invoice, error) {
+	recent, err := c.newestInvoicesWithLines(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	gathering, err := c.listInvoicesWithLines(ctx, customerID, om.InvoiceStatusGathering)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(recent))
+	for _, inv := range recent {
+		seen[inv.Id] = true
+	}
+	for _, inv := range gathering {
+		if !seen[inv.Id] && !IsInvoiceDeleted(inv) {
+			recent = append(recent, inv)
+		}
+	}
+	return recent, nil
+}
+
+// newestInvoicesWithLines lists the customer's newest invoices, a page of
+// chargeLineSearchPageSize, with their lines.
+func (c *client) newestInvoicesWithLines(ctx context.Context, customerID CustomerID) ([]om.Invoice, error) {
 	if customerID == "" {
 		return nil, &PermanentError{Err: errors.New("customerID is required")}
 	}

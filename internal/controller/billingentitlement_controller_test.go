@@ -57,6 +57,8 @@ type fakeSubscriptionClient struct {
 	// otherFeeLines are fee lines other subscriptions hold for the days
 	// a catch-up would charge.
 	otherFeeLines []om.InvoiceLine
+	// created is every catch-up line created, by UID, in order.
+	created []string
 }
 
 func (f *fakeSubscriptionClient) InvoiceChargeLinesNow(_ context.Context, _ openmeter.CustomerID, lineIDs ...string) error {
@@ -89,6 +91,7 @@ func (f *fakeSubscriptionClient) CreateCatchUpLine(_ context.Context, _ openmete
 		f.catchUps = map[string]openmeter.CatchUpLine{}
 	}
 	f.catchUps[line.UID] = line
+	f.created = append(f.created, line.UID)
 	return openmeter.ChargeLineRef{LineID: "line-" + line.UID, InvoiceStatus: om.InvoiceStatusGathering, InvoiceAt: line.InvoiceAt}, nil
 }
 
@@ -1188,6 +1191,48 @@ func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
 		be, _ = getEntitlement(t, r, testBEName)
 		if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok {
 			t.Errorf("%s left once every fee is caught up", ContractCatchUpAnnotation)
+		}
+	})
+
+	t.Run("not charged twice once the first invoice is too old to find", func(t *testing.T) {
+		audit := billingv1alpha1.ServicePricingSnapshot{
+			Name: "audit-fee", BillingTiming: billingv1alpha1.BillingTimingInArrears,
+			Spec: billingv1alpha1.ServicePricingSpec{
+				DisplayName: "Audit", ChargeType: billingv1alpha1.ChargeTypeRecurring,
+				Amount: "900.00", Interval: billingv1alpha1.ChargeIntervalQuarterly,
+			},
+		}
+		withAudit := offer.DeepCopy()
+		withAudit.Spec.ServicePricings = append(withAudit.Spec.ServicePricings, audit)
+		r, omc, _ := newEntitlementReconciler(t, contract(), testAccount(), withAudit)
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.created) != 1 || len(omc.invoiced) != 1 {
+			t.Fatalf("created %v, invoiced %v; want the metal fee's catch-up, invoiced", omc.created, omc.invoiced)
+		}
+
+		// Weeks on, with the audit fee still waiting, the first invoice has
+		// left the page of recent invoices: neither the metal fee's first
+		// period nor its catch-up can be found, and the earliest of its
+		// periods left is next month's. It isn't caught up again.
+		delete(omc.catchUps, testBEName+"-uid/metal-fee")
+		next := feeLine(om.InvoiceStatusGathering)
+		next.Line.Id = "fee-line-february"
+		next.Line.Period = om.Period{From: firstBillingDate, To: firstBillingDate.AddDate(0, 1, 0)}
+		next.Line.InvoiceAt = firstBillingDate
+		omc.feeLines = []openmeter.FeeLineRef{next}
+		r.Now = func() time.Time { return subscribedAt.AddDate(0, 0, 40) }
+		reconcileEntitlement(t, r, testBEName)
+		be, _ := getEntitlement(t, r, testBEName)
+		if len(omc.created) != 1 || len(omc.invoiced) != 1 {
+			t.Errorf("created %v, invoiced %v; want nothing more", omc.created, omc.invoiced)
+		}
+		if got := be.Annotations[ContractCatchUpFeesAnnotation]; got != "metal-fee" {
+			t.Errorf("%s = %q, want the metal fee recorded as caught up", ContractCatchUpFeesAnnotation, got)
 		}
 	})
 

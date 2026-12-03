@@ -63,6 +63,50 @@ const (
 	contractCatchUpInvoiced = ";invoiced"
 )
 
+// ContractCatchUpFeesAnnotation records on a BillingEntitlement, while
+// ContractCatchUpAnnotation is there, the fees (their ServicePricings,
+// comma-separated) already caught up, or that won't be. A fee billed in
+// arrears can wait months for its first period, and by then the catch-up
+// lines of the others may be on invoices too old to find, so a fee is
+// recorded as done as soon as its catch-up exists, and never looked at
+// again: it can't be charged twice.
+const ContractCatchUpFeesAnnotation = "openmeter.miloapis.com/contractCatchUpFees"
+
+// caughtUpFees are the fees ContractCatchUpFeesAnnotation records.
+func caughtUpFees(be *billingv1alpha1.BillingEntitlement) map[string]bool {
+	done := map[string]bool{}
+	for _, name := range strings.Split(be.Annotations[ContractCatchUpFeesAnnotation], ",") {
+		if name != "" {
+			done[name] = true
+		}
+	}
+	return done
+}
+
+// recordCaughtUp adds names to ContractCatchUpFeesAnnotation.
+func (r *BillingEntitlementReconciler) recordCaughtUp(ctx context.Context, be *billingv1alpha1.BillingEntitlement, names ...string) error {
+	done := caughtUpFees(be)
+	all := strings.Split(be.Annotations[ContractCatchUpFeesAnnotation], ",")
+	if all[0] == "" {
+		all = nil
+	}
+	for _, name := range names {
+		if !done[name] {
+			done[name] = true
+			all = append(all, name)
+		}
+	}
+	base := be.DeepCopy()
+	if be.Annotations == nil {
+		be.Annotations = map[string]string{}
+	}
+	be.Annotations[ContractCatchUpFeesAnnotation] = strings.Join(all, ",")
+	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("record the fees caught up: %w", err)
+	}
+	return nil
+}
+
 // recordContractCatchUp records ContractCatchUpAnnotation when current, the
 // subscription the account has just moved onto its contract on, started
 // after the contract and offer has recurring fees to catch up.
@@ -129,21 +173,50 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 	// aren't charged again: billing refuses a contract starting before
 	// today over an Offer with recurring fees, but not one set on a new
 	// entitlement after the old one was deleted.
-	skip, err := r.previousPlanCharged(ctx, be, customerID, subscriptionID, lines, startsAt)
-	if err != nil {
-		return 0, err
+	// Decided once, before any fee is caught up.
+	done := caughtUpFees(be)
+	if len(done) == 0 {
+		skip, err := r.previousPlanCharged(ctx, be, customerID, subscriptionID, lines, startsAt)
+		if err != nil {
+			return 0, err
+		}
+		if skip {
+			var names []string
+			for _, sp := range recurringFees(offer) {
+				names = append(names, sp.Name)
+			}
+			if err := r.recordCaughtUp(ctx, be, names...); err != nil {
+				return 0, err
+			}
+			done = caughtUpFees(be)
+		}
 	}
 	for _, sp := range recurringFees(offer) {
-		if skip {
-			break
-		}
 		uid := string(be.UID) + "/" + sp.Name
+		if done[sp.Name] {
+			// Caught up already. Until the first invoice is out, its line
+			// is recent, and invoiced with it.
+			if !invoiced {
+				existing, err := r.OpenMeterClient.FindCatchUpLine(ctx, customerID, uid)
+				if err != nil {
+					return 0, err
+				}
+				if existing != nil {
+					catchUps = append(catchUps, *existing)
+				}
+			}
+			continue
+		}
+		// A line made on a pass that couldn't record it.
 		existing, err := r.OpenMeterClient.FindCatchUpLine(ctx, customerID, uid)
 		if err != nil {
 			return 0, err
 		}
 		if existing != nil {
 			catchUps = append(catchUps, *existing)
+			if err := r.recordCaughtUp(ctx, be, sp.Name); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		first, ok := firstFeeLine(lines, sp.Name)
@@ -161,9 +234,15 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 			// Nothing to retry: OpenMeter's first period isn't one the
 			// provider can price from the contract's start.
 			unpriced = append(unpriced, fmt.Sprintf("%s (%v)", feeDisplayName(sp), err))
+			if err := r.recordCaughtUp(ctx, be, sp.Name); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		if line == nil {
+			if err := r.recordCaughtUp(ctx, be, sp.Name); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		ref, err := r.OpenMeterClient.CreateCatchUpLine(ctx, customerID, *line)
@@ -171,6 +250,9 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 			return 0, fmt.Errorf("fee %s: %w", sp.Name, err)
 		}
 		catchUps = append(catchUps, ref)
+		if err := r.recordCaughtUp(ctx, be, sp.Name); err != nil {
+			return 0, err
+		}
 		what := fmt.Sprintf("%s %s for %s to %s", feeDisplayName(sp), line.AmountBeforeDiscount,
 			line.From.Format(time.RFC3339), line.To.Format(time.RFC3339))
 		charged = append(charged, what)
@@ -224,6 +306,7 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 	}
 	base := be.DeepCopy()
 	delete(be.Annotations, ContractCatchUpAnnotation)
+	delete(be.Annotations, ContractCatchUpFeesAnnotation)
 	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
 		return 0, fmt.Errorf("record the contract's catch-up as done: %w", err)
 	}
