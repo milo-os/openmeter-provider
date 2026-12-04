@@ -1,0 +1,32 @@
+# The contract: one fee, monthly in advance, and no usage, so the account's
+# usage is free under it. Published with ../offer/publish.sh (billing's
+# operator does not run in e2e). Labelled for the account, as the staff
+# portal labels a contract's Offer, so a draft of it can be previewed.
+apiVersion: billing.miloapis.com/v1alpha1
+kind: ServicePricing
+metadata:
+  name: cl-monthly-fee
+spec:
+  displayName: "Dedicated server"
+  chargeType: Recurring
+  currency: USD
+  amount: "3100.00"
+  interval: monthly
+  serviceRef: bare-metal.miloapis.com
+---
+apiVersion: billing.miloapis.com/v1alpha1
+kind: Offer
+metadata:
+  name: e2e-cl-offer
+  labels:
+    billing.miloapis.com/contract-billing-account: e2e-cl-account
+    billing.miloapis.com/contract-organization: openmeter-system
+  annotations:
+    kubernetes.io/display-name: "E2E Late Contract"
+spec:
+  launchStage: Draft
+  chargeTypes:
+    - Recurring
+  servicePricingRefs:
+    - name: cl-monthly-fee
+      namespace: openmeter-system

@@ -512,3 +512,74 @@ func TestInvoiceWriter_UsesAOneTimeFeesSupplyDate(t *testing.T) {
 		}
 	}
 }
+
+// A contract fee's catch-up line is folded into the line of the fee's first
+// period it runs on to, so the invoice has one line for the fee from the
+// contract's start; a discounted fee's, or one whose first period isn't on
+// the invoice, stays a line of its own under the fee's pricing.
+func TestInvoiceWriterLines_FoldsContractCatchUps(t *testing.T) {
+	startsAt := time.Date(2026, time.December, 3, 0, 0, 0, 0, time.UTC)
+	subscribed := time.Date(2026, time.December, 3, 18, 20, 31, 0, time.UTC)
+	firstPeriod := om.Period{From: subscribed, To: time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)}
+	fee := func(discounted bool) om.InvoiceLine {
+		l := om.InvoiceLine{
+			Id: "01LINEMETAL", Name: "Metal", Status: om.InvoiceLineStatusValid, Period: firstPeriod,
+			Description: strp("ServicePricing metal-fee (metal.datumapis.com)"),
+			Totals:      om.InvoiceTotals{Amount: "2723.81"},
+			Children: &[]om.InvoiceDetailedLine{{Id: "01DETAILMETAL", Name: "Metal", Period: firstPeriod,
+				Quantity: strp("1"), PerUnitAmount: strp("2723.81"), Totals: om.InvoiceTotals{Amount: "2723.81"}}},
+		}
+		if discounted {
+			l.RateCard = &om.InvoiceUsageBasedRateCard{Discounts: &om.BillingDiscounts{
+				Percentage: &om.BillingDiscountPercentage{Percentage: models.NewPercentage(10)}}}
+		}
+		return l
+	}
+	catchUp := func(discount string) om.InvoiceLine {
+		md := om.Metadata{openmeter.CatchUpMetadataKey: "metal-fee", openmeter.CatchUpAmountMetadataKey: "176.19"}
+		if discount != "" {
+			md[openmeter.ChargeDiscountMetadataKey] = discount
+		}
+		return om.InvoiceLine{
+			Id: "01LINECATCHUP", Name: "Metal", Status: om.InvoiceLineStatusValid,
+			Period: om.Period{From: startsAt, To: subscribed}, Description: strp("ServicePricing metal-fee (metal.datumapis.com)"),
+			Metadata: &md, Totals: om.InvoiceTotals{Amount: "176.19"},
+			Children: &[]om.InvoiceDetailedLine{{Id: "01DETAILCATCHUP", Totals: om.InvoiceTotals{Amount: "176.19"}}},
+		}
+	}
+	write := func(t *testing.T, lines ...om.InvoiceLine) []stripev1alpha1.StripeInvoiceLine {
+		t.Helper()
+		h := newWriterHarness(t)
+		out, _, held, err := h.r.invoiceWriterLines(context.Background(), om.Invoice{Id: "01INVOICE", Lines: &lines}, nil)
+		if err != nil || held != "" {
+			t.Fatalf("invoiceWriterLines: held %q, %v", held, err)
+		}
+		return out
+	}
+
+	t.Run("folded into the fee's first period", func(t *testing.T) {
+		out := write(t, fee(false), catchUp(""))
+		if len(out) != 1 {
+			t.Fatalf("lines = %+v, want the fee's alone", out)
+		}
+		l := out[0]
+		if l.Amount != "2900.00" || l.Quantity != "1" || l.UnitAmount != "2900.00" || l.ServicePricingRef.Name != "metal-fee" ||
+			!l.Period.Start.Time.Equal(startsAt) || !l.Period.End.Time.Equal(firstPeriod.To.Add(-time.Second)) {
+			t.Errorf("line = %+v, want 2,900.00 for 3 to 31 December", l)
+		}
+	})
+
+	t.Run("a line of its own when discounted", func(t *testing.T) {
+		out := write(t, fee(true), catchUp("10"))
+		if len(out) != 2 || out[1].Amount != "176.19" || out[1].DiscountPercent != "10" || out[1].ServicePricingRef.Name != "metal-fee" {
+			t.Errorf("lines = %+v, want the fee's and the catch-up's, 10%% off", out)
+		}
+	})
+
+	t.Run("a line of its own without the fee's first period", func(t *testing.T) {
+		out := write(t, catchUp(""))
+		if len(out) != 1 || out[0].Amount != "176.19" || !out[0].Period.Start.Time.Equal(startsAt) || out[0].Description != "Metal" {
+			t.Errorf("lines = %+v, want the catch-up as the fee", out)
+		}
+	})
+}

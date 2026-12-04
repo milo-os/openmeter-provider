@@ -1,0 +1,10 @@
+apiVersion: billing.miloapis.com/v1alpha1
+kind: BillingAccount
+metadata:
+  name: e2e-cl-account
+spec:
+  currencyCode: USD
+  contactInfo:
+    email: late-contract@example.com
+  defaultPaymentMethodRef:
+    name: e2e-cl-payment-method

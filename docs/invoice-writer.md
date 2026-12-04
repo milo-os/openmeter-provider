@@ -135,6 +135,21 @@ The line's amount is the charge's quantity × unit price, rounded to the
 cent half away from zero, as billing rounds it. A unit price can have up to
 12 decimal places: 192 × 26.480729 bills 5084.30.
 
+A contract the account moved onto after it started has a catch-up line per
+recurring fee (`datum_contract_catch_up`): the days from the contract's start
+to its subscription's, sized so the two charge the fee's first period from
+the contract's start. The provider starts such a subscription a little late,
+so the catch-up is due, and invoiced, with the fee's first period:
+
+- When the fee's first-period line is on the invoice and runs on from the
+  catch-up, and neither is discounted, the catch-up is folded into it: one
+  line for the fee from the contract's start, 1 × the two amounts together.
+- Otherwise the catch-up is a line of its own under the fee's pricing, its
+  amount before the fee's discount (`datum_amount_before_discount`) with the
+  discount (`datum_discount_percent`) put back, as for a charge. Folding a
+  discounted line could round its discount a cent away from OpenMeter's
+  total, which holds the invoice.
+
 ### Due Date
 
 A charge invoiced now can set `spec.daysUntilDue`, its own due date in

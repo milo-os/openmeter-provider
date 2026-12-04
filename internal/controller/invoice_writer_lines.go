@@ -34,6 +34,12 @@ const maxStripeInvoiceLines = 250
 //   - A charge staff added (its line carries datum_charge) becomes one
 //     Stripe line from the Charge: its description, pricing (or the custom
 //     charge pricing), quantity, unit price, tax, discount and note.
+//   - A contract fee's catch-up line (datum_contract_catch_up: the days
+//     before its subscription started, see contract_catchup.go) is folded
+//     into the fee's first-period line when it runs on from it and neither
+//     is discounted, so the fee's first period is one line from the
+//     contract's start. Otherwise it's a line of its own, under the fee's
+//     pricing.
 //
 // It also returns when each line says payment is due (see
 // invoiceDaysUntilDue).
@@ -44,10 +50,19 @@ func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv o
 	if inv.Lines == nil {
 		return nil, nil, "OpenMeter returned it without its lines", nil
 	}
-	var out []stripev1alpha1.StripeInvoiceLine
+	var out, catchUps []stripev1alpha1.StripeInvoiceLine
 	var dues []lineDueDays
 	for _, line := range *inv.Lines {
 		if line.DeletedAt != nil || line.Status != om.InvoiceLineStatusValid {
+			continue
+		}
+		if pricing := lineMetadata(line.Metadata)[openmeter.CatchUpMetadataKey]; pricing != "" {
+			l, held := catchUpWriterLine(line, pricing)
+			if held != "" {
+				return nil, nil, held, nil
+			}
+			catchUps = append(catchUps, l)
+			dues = append(dues, lineDueDays{line: fmt.Sprintf("line %s (%s)", line.Id, line.Name)})
 			continue
 		}
 		if ref := lineMetadata(line.Metadata)[openmeter.ChargeMetadataKey]; ref != "" {
@@ -68,10 +83,82 @@ func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv o
 			dues = append(dues, lineDueDays{line: fmt.Sprintf("line %s (%s)", line.Id, line.Name)})
 		}
 	}
+	out = foldCatchUps(out, catchUps)
 	if len(out) > maxStripeInvoiceLines {
 		return nil, nil, fmt.Sprintf("it has %d lines to bill, more than a StripeInvoice takes (%d)", len(out), maxStripeInvoiceLines), nil
 	}
 	return out, dues, "", nil
+}
+
+// catchUpWriterLine builds the Stripe line for a contract fee's catch-up
+// line, under pricing, the fee's: its amount before the fee's discount, and
+// the discount, from the line's metadata.
+func catchUpWriterLine(line om.InvoiceLine, pricing string) (stripev1alpha1.StripeInvoiceLine, string) {
+	meta := lineMetadata(line.Metadata)
+	amount, err := decimal.NewFromString(meta[openmeter.CatchUpAmountMetadataKey])
+	if err != nil || amount.IsNegative() {
+		return stripev1alpha1.StripeInvoiceLine{}, fmt.Sprintf("catch-up line %s has amount %q, which can't be billed",
+			line.Id, meta[openmeter.CatchUpAmountMetadataKey])
+	}
+	var rateCardTax *om.TaxConfig
+	if line.RateCard != nil {
+		rateCardTax = line.RateCard.TaxConfig
+	}
+	return stripev1alpha1.StripeInvoiceLine{
+		Key:               line.Id,
+		Description:       truncate(line.Name, 500),
+		ServicePricingRef: stripev1alpha1.ServicePricingRef{Namespace: billingv1alpha1.DefaultServicePricingNamespace, Name: pricing},
+		Quantity:          "1",
+		UnitAmount:        amount.StringFixed(2),
+		Amount:            amount.StringFixed(2),
+		Period:            inclusivePeriod(line.Period),
+		Tax:               lineTax(line.TaxConfig, rateCardTax),
+		DiscountPercent:   meta[openmeter.ChargeDiscountMetadataKey],
+		Metadata: map[string]string{
+			lineMetadataServicePricing: pricing,
+			lineMetadataOpenMeterLine:  line.Id,
+			lineMetadataCatchUp:        "true",
+		},
+	}, ""
+}
+
+// lineMetadataCatchUp marks a Stripe line as, or as holding, a contract
+// fee's catch-up.
+const lineMetadataCatchUp = "contract_catch_up"
+
+// foldCatchUps adds each catch-up line to the line of its fee's first
+// period on the invoice, when there is one that starts the second after it
+// ends, and neither is discounted: the fee's line then runs from the
+// catch-up's start, for both amounts, as one unit. Folding a discounted
+// line could round the discount a cent differently from OpenMeter, whose
+// totals the invoice must match, so it stays a line of its own, as does a
+// catch-up whose fee's first period isn't on the invoice.
+func foldCatchUps(lines, catchUps []stripev1alpha1.StripeInvoiceLine) []stripev1alpha1.StripeInvoiceLine {
+	for _, cu := range catchUps {
+		folded := false
+		for i := range lines {
+			l := &lines[i]
+			if l.ServicePricingRef != cu.ServicePricingRef || l.DiscountPercent != "" || cu.DiscountPercent != "" ||
+				l.Metadata[lineMetadataCatchUp] != "" || !l.Period.Start.Equal(ptr.To(metav1.NewTime(cu.Period.End.Add(time.Second)))) {
+				continue
+			}
+			a, err1 := decimal.NewFromString(l.Amount)
+			b, err2 := decimal.NewFromString(cu.Amount)
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			total := a.Add(b).StringFixed(2)
+			l.Quantity, l.UnitAmount, l.Amount = "1", total, total
+			l.Period.Start = cu.Period.Start
+			l.Metadata[lineMetadataCatchUp] = cu.Key
+			folded = true
+			break
+		}
+		if !folded {
+			lines = append(lines, cu)
+		}
+	}
+	return lines
 }
 
 // lineDueDays is when one line on the invoice says payment is due: a

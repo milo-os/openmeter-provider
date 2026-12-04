@@ -47,6 +47,52 @@ type fakeSubscriptionClient struct {
 	cancelFn    func(openmeter.CustomerKey) error
 	endCalls    [][]openmeter.FeeEnd
 	endFn       func([]openmeter.FeeEnd) (openmeter.FeeEndResult, error)
+
+	// feeLines are the subscription's flat-fee lines OpenMeter holds, and
+	// catchUps the catch-up lines created, by UID.
+	feeLines []openmeter.FeeLineRef
+	catchUps map[string]openmeter.CatchUpLine
+	// invoiced is each InvoiceChargeLinesNow call's lines.
+	invoiced [][]string
+	// otherFeeLines are fee lines other subscriptions hold for the days
+	// a catch-up would charge.
+	otherFeeLines []om.InvoiceLine
+	// created is every catch-up line created, by UID, in order.
+	created []string
+}
+
+func (f *fakeSubscriptionClient) InvoiceChargeLinesNow(_ context.Context, _ openmeter.CustomerID, lineIDs ...string) error {
+	f.invoiced = append(f.invoiced, lineIDs)
+	return nil
+}
+
+func (f *fakeSubscriptionClient) GetCustomer(_ context.Context, key openmeter.CustomerKey) (om.Customer, error) {
+	return om.Customer{Id: "cust-" + string(key)}, nil
+}
+
+func (f *fakeSubscriptionClient) SubscriptionFeeLines(_ context.Context, _ openmeter.CustomerID, subscriptionID string) ([]openmeter.FeeLineRef, error) {
+	f.calls = append(f.calls, "SubscriptionFeeLines "+subscriptionID)
+	return f.feeLines, nil
+}
+
+func (f *fakeSubscriptionClient) OtherFeeLines(context.Context, openmeter.CustomerID, string, time.Time, time.Time) ([]om.InvoiceLine, error) {
+	return f.otherFeeLines, nil
+}
+
+func (f *fakeSubscriptionClient) FindCatchUpLine(_ context.Context, _ openmeter.CustomerID, uid string) (*openmeter.ChargeLineRef, error) {
+	if line, ok := f.catchUps[uid]; ok {
+		return &openmeter.ChargeLineRef{LineID: "line-" + uid, InvoiceStatus: om.InvoiceStatusGathering, InvoiceAt: line.InvoiceAt}, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeSubscriptionClient) CreateCatchUpLine(_ context.Context, _ openmeter.CustomerID, line openmeter.CatchUpLine) (openmeter.ChargeLineRef, error) {
+	if f.catchUps == nil {
+		f.catchUps = map[string]openmeter.CatchUpLine{}
+	}
+	f.catchUps[line.UID] = line
+	f.created = append(f.created, line.UID)
+	return openmeter.ChargeLineRef{LineID: "line-" + line.UID, InvoiceStatus: om.InvoiceStatusGathering, InvoiceAt: line.InvoiceAt}, nil
 }
 
 func (f *fakeSubscriptionClient) EndFees(_ context.Context, subscriptionID string, fees []openmeter.FeeEnd, _ time.Time) (openmeter.FeeEndResult, error) {
@@ -969,79 +1015,300 @@ func TestBillingEntitlement_EndsFeesAfterTheirPeriods(t *testing.T) {
 	})
 }
 
-// A subscription that starts after the contract's start bills a prorated
-// first period, and the provider warns about it; one on time doesn't.
+// A contract the account moves onto after it started starts its
+// subscription a little later, and the days before are added to each
+// recurring fee's first period as a catch-up line: with the fee's first
+// period, the two come to the fee charged from the contract's start.
 func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
-	startsAt := time.Date(2026, time.March, 18, 0, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name    string
-		started time.Time
-		warn    bool
-	}{
-		{name: "on time", started: startsAt},
-		{name: "late", started: startsAt.Add(3 * time.Hour), warn: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			be := testEntitlement(testBEName, "test-offer")
-			be.Spec.Contract = &billingv1alpha1.BillingContract{StartsAt: metav1.NewTime(startsAt)}
-			r, omc, rec := newEntitlementReconciler(t, be, testAccount(), cpuOffer())
-			r.Now = func() time.Time { return tc.started.Add(time.Second) }
-			omc.ensureFn = func(d openmeter.DesiredSubscription) (openmeter.SubscriptionState, error) {
-				return openmeter.SubscriptionState{
-					Current: om.Subscription{Id: "sub-1", Status: om.SubscriptionStatusActive, ActiveFrom: tc.started,
-						Plan: &om.PlanReference{Key: d.PlanKey, Version: 1}},
-					PlanVersion: 1,
-					Changed:     true,
-				}, nil
-			}
-			reconcileEntitlement(t, r, testBEName)
-			if got := hasEventPrefix(rec, "Warning "+EventReasonContractStartedLate+" the account moved onto the contract at 2026-03-18T03:00:00Z, 3h0m0s after"); got != tc.warn {
-				t.Errorf("ContractStartedLate warning = %v, want %v", got, tc.warn)
-			}
-		})
+	startsAt := time.Date(2026, time.December, 3, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, time.December, 3, 18, 20, 0, 0, time.UTC)
+	subscribedAt := now.Add(contractLateStartLead)
+	firstBillingDate := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fee := billingv1alpha1.ServicePricingSnapshot{
+		Name: "metal-fee",
+		Spec: billingv1alpha1.ServicePricingSpec{
+			DisplayName: "Metal", ChargeType: billingv1alpha1.ChargeTypeRecurring,
+			Amount: "3100.00", Interval: billingv1alpha1.ChargeIntervalMonthly,
+		},
 	}
+	offer := cpuOffer()
+	offer.Spec.ServicePricings = []billingv1alpha1.ServicePricingSnapshot{fee}
+	contract := func() *billingv1alpha1.BillingEntitlement {
+		be := testEntitlement(testBEName, "test-offer")
+		be.Spec.Contract = &billingv1alpha1.BillingContract{StartsAt: metav1.NewTime(startsAt),
+			BillingDay: billingv1alpha1.ContractBillingDayDayOfMonth, BillingDayOfMonth: 1}
+		return be
+	}
+	subscribed := func(d openmeter.DesiredSubscription) (openmeter.SubscriptionState, error) {
+		return openmeter.SubscriptionState{
+			Current: om.Subscription{Id: "sub-2", Status: om.SubscriptionStatusScheduled, ActiveFrom: subscribedAt,
+				Plan: &om.PlanReference{Key: d.PlanKey, Version: 1}},
+			PlanVersion: 1,
+			Changed:     true,
+		}, nil
+	}
+	// OpenMeter's own first period: 3,100 for 18:20:30 on 3 December to 1
+	// January, of 31 days.
+	charged, err := openmeter.FirstPeriodCharge("3100.00", billingAnchorOn(1), 1, subscribedAt, firstBillingDate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	description := "ServicePricing metal-fee"
+	feeLine := func(status om.InvoiceStatus) openmeter.FeeLineRef {
+		var price om.RateCardUsageBasedPrice
+		if err := price.FromFlatPriceWithPaymentTerm(om.FlatPriceWithPaymentTerm{Type: om.FlatPriceWithPaymentTermTypeFlat, Amount: charged}); err != nil {
+			t.Fatal(err)
+		}
+		return openmeter.FeeLineRef{InvoiceStatus: status, Line: om.InvoiceLine{
+			Id: "fee-line", Name: "Metal", Description: &description, Currency: "USD",
+			Period:    om.Period{From: subscribedAt, To: firstBillingDate},
+			InvoiceAt: subscribedAt, Price: &price,
+		}}
+	}
+
+	t.Run("starts late and catches up", func(t *testing.T) {
+		r, omc, rec := newEntitlementReconciler(t, contract(), testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+
+		if d := omc.ensureCalls[0]; d.LateStartLead != contractLateStartLead {
+			t.Errorf("LateStartLead = %v, want %v", d.LateStartLead, contractLateStartLead)
+		}
+		line, ok := omc.catchUps[testBEName+"-uid/metal-fee"]
+		if !ok {
+			t.Fatalf("no catch-up line; created %v", omc.catchUps)
+		}
+		// 29 of December's 31 days: 2,900.00 in all.
+		want, _ := openmeter.SubtractAmounts("2900.00", charged)
+		if line.AmountBeforeDiscount != want || !line.From.Equal(startsAt) || !line.To.Equal(subscribedAt) ||
+			!line.InvoiceAt.Equal(subscribedAt) || line.Name != "Metal" || line.Description == nil || *line.Description != description {
+			t.Errorf("catch-up = %+v, want %s from %s to %s, due with the fee", line, want, startsAt, subscribedAt)
+		}
+		if !hasEventPrefix(rec, "Normal "+EventReasonContractCatchUpCharged) {
+			t.Error("no ContractCatchUpCharged event")
+		}
+
+		// Nothing is invoiced before the subscription starts; then the
+		// fee's first period and its catch-up are, together.
+		be, _ := getEntitlement(t, r, testBEName)
+		if len(omc.invoiced) != 0 || be.Annotations[ContractCatchUpAnnotation] != "sub-2" {
+			t.Fatalf("invoiced %v, %s %q before the subscription starts; want nothing yet",
+				omc.invoiced, ContractCatchUpAnnotation, be.Annotations[ContractCatchUpAnnotation])
+		}
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		reconcileEntitlement(t, r, testBEName)
+		want2 := []string{"fee-line", "line-" + testBEName + "-uid/metal-fee"}
+		if len(omc.invoiced) != 1 || strings.Join(omc.invoiced[0], ",") != strings.Join(want2, ",") {
+			t.Errorf("invoiced %v, want %v together", omc.invoiced, want2)
+		}
+		be, _ = getEntitlement(t, r, testBEName)
+		if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok {
+			t.Errorf("%s left once the fee is caught up and invoiced", ContractCatchUpAnnotation)
+		}
+	})
+
+	t.Run("waits for OpenMeter's first period", func(t *testing.T) {
+		r, omc, _ := newEntitlementReconciler(t, contract(), testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		res := reconcileEntitlement(t, r, testBEName)
+		if len(omc.catchUps) != 0 || res.RequeueAfter != contractCatchUpPoll {
+			t.Errorf("catch-ups %v, requeue %v; want none yet, back in %v", omc.catchUps, res.RequeueAfter, contractCatchUpPoll)
+		}
+		be, _ := getEntitlement(t, r, testBEName)
+		if be.Annotations[ContractCatchUpAnnotation] != "sub-2" {
+			t.Errorf("%s = %q, want the subscription, sub-2", ContractCatchUpAnnotation, be.Annotations[ContractCatchUpAnnotation])
+		}
+
+		// Started, the account isn't moved again, and the catch-up goes on.
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.catchUps) != 1 {
+			t.Errorf("catch-ups %v, want the fee's", omc.catchUps)
+		}
+	})
+
+	t.Run("invoiced on its own when the first period went first", func(t *testing.T) {
+		r, omc, rec := newEntitlementReconciler(t, contract(), testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusIssued)}
+		reconcileEntitlement(t, r, testBEName)
+		if line := omc.catchUps[testBEName+"-uid/metal-fee"]; !line.InvoiceAt.Equal(now) {
+			t.Errorf("catch-up due %s, want now, %s", line.InvoiceAt, now)
+		}
+		if !hasEventPrefix(rec, "Warning "+EventReasonContractCatchUpSeparate) {
+			t.Error("no ContractCatchUpSeparate warning")
+		}
+	})
+
+	t.Run("a fee billed in arrears doesn't hold up the first invoice", func(t *testing.T) {
+		audit := billingv1alpha1.ServicePricingSnapshot{
+			Name: "audit-fee", BillingTiming: billingv1alpha1.BillingTimingInArrears,
+			Spec: billingv1alpha1.ServicePricingSpec{
+				DisplayName: "Audit", ChargeType: billingv1alpha1.ChargeTypeRecurring,
+				Amount: "900.00", Interval: billingv1alpha1.ChargeIntervalQuarterly,
+			},
+		}
+		withAudit := offer.DeepCopy()
+		withAudit.Spec.ServicePricings = append(withAudit.Spec.ServicePricings, audit)
+		r, omc, _ := newEntitlementReconciler(t, contract(), testAccount(), withAudit)
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+
+		// Started, with no first period for the audit fee yet: the first
+		// invoice goes out, and the audit fee waits.
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		res := reconcileEntitlement(t, r, testBEName)
+		be, _ := getEntitlement(t, r, testBEName)
+		// Looked at again by the hourly look or the resync, whichever is first.
+		if len(omc.invoiced) != 1 || be.Annotations[ContractCatchUpAnnotation] != "sub-2;invoiced" ||
+			res.RequeueAfter != min(contractCatchUpArrearsPoll, subscriptionResyncAfter) {
+			t.Fatalf("invoiced %v, %s %q, requeue %v; want the first charges invoiced and the audit fee waiting",
+				omc.invoiced, ContractCatchUpAnnotation, be.Annotations[ContractCatchUpAnnotation], res.RequeueAfter)
+		}
+
+		// OpenMeter works out the audit fee's first period: it's caught up,
+		// due with it, and nothing is invoiced again.
+		auditEnd := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
+		var price om.RateCardUsageBasedPrice
+		_ = price.FromFlatPriceWithPaymentTerm(om.FlatPriceWithPaymentTerm{Type: om.FlatPriceWithPaymentTermTypeFlat, Amount: "254.80"})
+		auditDescription := "ServicePricing audit-fee"
+		omc.feeLines = append(omc.feeLines, openmeter.FeeLineRef{InvoiceStatus: om.InvoiceStatusGathering, Line: om.InvoiceLine{
+			Id: "audit-line", Name: "Audit", Description: &auditDescription, Currency: "USD",
+			Period: om.Period{From: subscribedAt, To: auditEnd}, InvoiceAt: auditEnd, Price: &price,
+		}})
+		r.Now = func() time.Time { return subscribedAt.Add(15 * time.Minute) }
+		reconcileEntitlement(t, r, testBEName)
+		line, ok := omc.catchUps[testBEName+"-uid/audit-fee"]
+		if !ok || !line.InvoiceAt.Equal(auditEnd) || len(omc.invoiced) != 1 {
+			t.Errorf("audit catch-up %+v (%v), invoiced %v; want it due with its fee on %s, and no second invoice", line, ok, omc.invoiced, auditEnd)
+		}
+		be, _ = getEntitlement(t, r, testBEName)
+		if _, ok := be.Annotations[ContractCatchUpAnnotation]; ok {
+			t.Errorf("%s left once every fee is caught up", ContractCatchUpAnnotation)
+		}
+	})
+
+	t.Run("not charged twice once the first invoice is too old to find", func(t *testing.T) {
+		audit := billingv1alpha1.ServicePricingSnapshot{
+			Name: "audit-fee", BillingTiming: billingv1alpha1.BillingTimingInArrears,
+			Spec: billingv1alpha1.ServicePricingSpec{
+				DisplayName: "Audit", ChargeType: billingv1alpha1.ChargeTypeRecurring,
+				Amount: "900.00", Interval: billingv1alpha1.ChargeIntervalQuarterly,
+			},
+		}
+		withAudit := offer.DeepCopy()
+		withAudit.Spec.ServicePricings = append(withAudit.Spec.ServicePricings, audit)
+		r, omc, _ := newEntitlementReconciler(t, contract(), testAccount(), withAudit)
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.created) != 1 || len(omc.invoiced) != 1 {
+			t.Fatalf("created %v, invoiced %v; want the metal fee's catch-up, invoiced", omc.created, omc.invoiced)
+		}
+
+		// Weeks on, with the audit fee still waiting, the first invoice has
+		// left the page of recent invoices: neither the metal fee's first
+		// period nor its catch-up can be found, and the earliest of its
+		// periods left is next month's. It isn't caught up again.
+		delete(omc.catchUps, testBEName+"-uid/metal-fee")
+		next := feeLine(om.InvoiceStatusGathering)
+		next.Line.Id = "fee-line-february"
+		next.Line.Period = om.Period{From: firstBillingDate, To: firstBillingDate.AddDate(0, 1, 0)}
+		next.Line.InvoiceAt = firstBillingDate
+		omc.feeLines = []openmeter.FeeLineRef{next}
+		r.Now = func() time.Time { return subscribedAt.AddDate(0, 0, 40) }
+		reconcileEntitlement(t, r, testBEName)
+		be, _ := getEntitlement(t, r, testBEName)
+		if len(omc.created) != 1 || len(omc.invoiced) != 1 {
+			t.Errorf("created %v, invoiced %v; want nothing more", omc.created, omc.invoiced)
+		}
+		if got := be.Annotations[ContractCatchUpFeesAnnotation]; got != "metal-fee" {
+			t.Errorf("%s = %q, want the metal fee recorded as caught up", ContractCatchUpFeesAnnotation, got)
+		}
+	})
+
+	t.Run("not charged again over the previous plan's fees", func(t *testing.T) {
+		r, omc, rec := newEntitlementReconciler(t, contract(), testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		omc.otherFeeLines = []om.InvoiceLine{{Id: "old-fee", Name: "Pro plan",
+			Period: om.Period{From: startsAt.AddDate(0, 0, -2), To: subscribedAt}}}
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.catchUps) != 0 || !hasEventPrefix(rec, "Warning "+EventReasonContractCatchUpSkipped) {
+			t.Errorf("catch-ups %v; want none, and a ContractCatchUpSkipped warning", omc.catchUps)
+		}
+		// The fee's own first period is still invoiced when it starts.
+		r.Now = func() time.Time { return subscribedAt.Add(5 * time.Second) }
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.invoiced) != 1 || strings.Join(omc.invoiced[0], ",") != "fee-line" {
+			t.Errorf("invoiced %v, want the fee's first period alone", omc.invoiced)
+		}
+	})
+
+	t.Run("on time", func(t *testing.T) {
+		be := contract()
+		be.Spec.Contract.StartsAt = metav1.NewTime(now.Truncate(time.Hour))
+		r, omc, _ := newEntitlementReconciler(t, be, testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now.Truncate(time.Hour).Add(time.Minute) }
+		reconcileEntitlement(t, r, testBEName)
+		if d := omc.ensureCalls[0]; d.LateStartLead != 0 || len(omc.catchUps) != 0 {
+			t.Errorf("LateStartLead %v, catch-ups %v; want neither", d.LateStartLead, omc.catchUps)
+		}
+	})
+
+	t.Run("not again for a contract already started", func(t *testing.T) {
+		be := contract()
+		be.Annotations = map[string]string{ContractStartedAnnotation: startsAt.Format(time.RFC3339)}
+		r, omc, _ := newEntitlementReconciler(t, be, testAccount(), offer.DeepCopy())
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+		if d := omc.ensureCalls[0]; d.LateStartLead != 0 || len(omc.catchUps) != 0 {
+			t.Errorf("LateStartLead %v, catch-ups %v; want neither", d.LateStartLead, omc.catchUps)
+		}
+	})
 }
 
-// A contract billed on the invoice day keeps the account's anchor, so its
-// first period is prorated by design: starting seconds after the contract's
-// start isn't late, and only a start beyond the tolerance warns.
-func TestBillingEntitlement_ContractBilledOnTheInvoiceDay(t *testing.T) {
+// A contract billed on the invoice day keeps the account's anchor, and one
+// billed on a day of its own bills on that day; both still start from the
+// contract's start.
+func TestBillingEntitlement_ContractBilledOnASetDay(t *testing.T) {
 	startsAt := time.Date(2026, time.March, 18, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name    string
-		started time.Time
-		warn    bool
+		day     billingv1alpha1.ContractBillingDay
+		ownDay  int32
+		wantDay int
 	}{
-		{name: "on time", started: startsAt.Add(20 * time.Second)},
-		{name: "late", started: startsAt.Add(3 * time.Hour), warn: true},
+		{name: "the invoice day", day: billingv1alpha1.ContractBillingDayInvoiceDay, wantDay: 5},
+		{name: "a day of its own", day: billingv1alpha1.ContractBillingDayDayOfMonth, ownDay: 20, wantDay: 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			be := testEntitlement(testBEName, "test-offer")
 			be.Spec.Contract = &billingv1alpha1.BillingContract{StartsAt: metav1.NewTime(startsAt),
-				BillingDay: billingv1alpha1.ContractBillingDayInvoiceDay}
+				BillingDay: tc.day, BillingDayOfMonth: tc.ownDay}
 			account := testAccount()
 			account.Spec.PaymentTerms = &billingv1alpha1.PaymentTerms{InvoiceDayOfMonth: 5}
-			r, omc, rec := newEntitlementReconciler(t, be, account, cpuOffer())
-			r.Now = func() time.Time { return tc.started.Add(time.Second) }
-			var desired openmeter.DesiredSubscription
-			omc.ensureFn = func(d openmeter.DesiredSubscription) (openmeter.SubscriptionState, error) {
-				desired = d
-				return openmeter.SubscriptionState{
-					Current: om.Subscription{Id: "sub-1", Status: om.SubscriptionStatusActive, ActiveFrom: tc.started,
-						Plan: &om.PlanReference{Key: d.PlanKey, Version: 1}},
-					PlanVersion: 1,
-					Changed:     true,
-				}, nil
-			}
+			r, omc, _ := newEntitlementReconciler(t, be, account, cpuOffer())
+			r.Now = func() time.Time { return startsAt.Add(20 * time.Second) }
 			reconcileEntitlement(t, r, testBEName)
-			if desired.BillingAnchor == nil || desired.BillingAnchor.Day() != 5 {
-				t.Errorf("billing anchor = %v, want the account's invoice day, the 5th", desired.BillingAnchor)
+			d := omc.ensureCalls[0]
+			if d.BillingAnchor == nil || d.BillingAnchor.Day() != tc.wantDay {
+				t.Errorf("billing anchor = %v, want the %d", d.BillingAnchor, tc.wantDay)
 			}
-			if desired.StartsAt == nil || !desired.StartsAt.Equal(startsAt) {
-				t.Errorf("starts at = %v, want the contract's start", desired.StartsAt)
-			}
-			if got := hasEventPrefix(rec, "Warning "+EventReasonContractStartedLate+" the account moved onto the contract at 2026-03-18T03:00:00Z, 3h0m0s after"); got != tc.warn {
-				t.Errorf("ContractStartedLate warning = %v, want %v", got, tc.warn)
+			if d.StartsAt == nil || !d.StartsAt.Equal(startsAt) || d.LateStartLead != 0 {
+				t.Errorf("starts at %v, late lead %v; want the contract's start, on time", d.StartsAt, d.LateStartLead)
 			}
 		})
 	}

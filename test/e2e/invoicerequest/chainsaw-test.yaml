@@ -14,9 +14,10 @@ spec:
         Offer (setup fee and first month) without anything reaching
         OpenMeter's invoices;
       - Issue is unsupported: OpenMeter sends the first invoice itself;
-      - moving it onto a contract starting today changes its plan straight
-        away, ends pay as you go and bills on today's day of the month, and
-        OpenMeter invoices the setup fee and first month on its own;
+      - moving it onto a contract starting today ends pay as you go and
+        starts the contract's subscription shortly after, billing on today's
+        day of the month, and the setup fee and the whole first month, from
+        midnight, are invoiced together straight away;
       - a Preview then shows what comes next, and OpenMeter already holds
         next month's fee from the end of the billing period, so later
         months need nobody;
@@ -165,7 +166,7 @@ spec:
             timeout: 150s
             content: bash issue-unsupported.sh
 
-    - name: moving it onto a contract starting today changes its plan and invoices it straight away
+    - name: moving it onto a contract starting today changes its plan and invoices it from midnight
       try:
         - script:
             timeout: 150s

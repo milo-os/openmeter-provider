@@ -1,0 +1,178 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: contract-late
+spec:
+  description: |
+    A contract entered after it started, end to end against a real
+    OpenMeter. The account is on pay as you go; staff then set up a
+    contract that started two days ago, billed on the 1st, with one fee
+    charged monthly in advance and no usage billed, as billing now allows
+    (up to 31 days back, on any day of the month):
+
+      - a preview of the draft charges the first invoice from the
+        contract's start to the first 1st after now;
+      - moving the account onto it ends pay as you go and starts the
+        contract's subscription shortly after, billing on the 1st, and the
+        provider adds the days before as a catch-up line;
+      - the first invoice is one invoice, sent once the subscription
+        starts, charging the fee from the contract's start: the same
+        amount, worked out independently by expected.py.
+
+    The invoice writer, which folds the catch-up into the fee's Stripe line,
+    doesn't run in e2e; its unit tests cover the fold. Billing's operator,
+    webhooks and stripe-provider don't run either: the Offers are published
+    with ../offer/publish.sh and the payment method chain is fabricated, as
+    in the invoicerequest suite. The first invoice stays open, so the
+    account is released with the force-delete annotation at the end.
+  namespace: openmeter-system
+  steps:
+    - name: start the OpenMeter query pod
+      try:
+        - apply:
+            file: query-pod.yaml
+        - assert:
+            timeout: 20s
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: openmeter-query-cl
+              status:
+                phase: Running
+
+    - name: publish the pay-as-you-go and contract Offers
+      try:
+        - apply:
+            file: payg.yaml
+        - apply:
+            file: offer.yaml
+        - script:
+            timeout: 30s
+            content: |
+              bash ../offer/publish.sh e2e-cl-payg
+              bash ../offer/publish.sh e2e-cl-offer
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: Offer
+              metadata:
+                name: e2e-cl-payg
+              status:
+                (conditions[?type == 'OpenMeterPlanSynced']):
+                  - status: "True"
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: Offer
+              metadata:
+                name: e2e-cl-offer
+              status:
+                (conditions[?type == 'OpenMeterPlanSynced']):
+                  - status: "True"
+
+    - name: create a billable account
+      try:
+        - apply:
+            file: billingaccount.yaml
+        - assert:
+            timeout: 30s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: BillingAccount
+              metadata:
+                name: e2e-cl-account
+                (finalizers[?@ == 'openmeter.miloapis.com/customer-link']): ['openmeter.miloapis.com/customer-link']
+        - script:
+            content: QUERY_POD=openmeter-query-cl sh ../billingaccount/resolve-stripe-customer.sh "$NAMESPACE" customerId
+            outputs:
+              - name: stripeCustomerId
+                value: ($stdout)
+        - script:
+            content: QUERY_POD=openmeter-query-cl sh ../billingaccount/resolve-stripe-customer.sh "$NAMESPACE" paymentMethodId
+            outputs:
+              - name: stripePaymentMethodId
+                value: ($stdout)
+        - apply:
+            file: paymentmethod.yaml
+        - patch:
+            file: paymentmethod-active.yaml
+            subresource: status
+        - patch:
+            file: stripepaymentmethod-active.yaml
+            subresource: status
+        - apply:
+            file: billingaccount-with-payment-method.yaml
+        - patch:
+            file: billingaccount-payment-method-ready.yaml
+            subresource: status
+
+    - name: an account on pay as you go is subscribed to it
+      try:
+        - script:
+            timeout: 10s
+            content: bash entitlement.sh payg
+        - script:
+            timeout: 100s
+            content: bash expect-payg.sh
+
+    - name: a preview of the draft charges it from its start
+      try:
+        - script:
+            timeout: 100s
+            content: bash preview-draft.sh
+
+    - name: moving the account onto the contract starts it shortly after and catches up the days before
+      try:
+        - script:
+            timeout: 10s
+            content: bash entitlement.sh contract
+        - script:
+            timeout: 190s
+            content: bash expect-move.sh
+      catch:
+        - script:
+            content: bash release-account.sh
+
+    - name: the first invoice charges the fee from the contract's start
+      try:
+        - script:
+            timeout: 130s
+            content: bash expect-first-invoice.sh
+      catch:
+        - script:
+            content: bash release-account.sh
+
+    - name: clean up
+      try:
+        - script:
+            timeout: 10s
+            content: kubectl delete billingentitlement e2e-cl-entitlement -n "$NAMESPACE" --wait=false
+        - error:
+            timeout: 60s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: BillingEntitlement
+              metadata:
+                name: e2e-cl-entitlement
+        - script:
+            timeout: 10s
+            content: bash release-account.sh
+        - script:
+            timeout: 10s
+            content: kubectl delete billingaccount e2e-cl-account -n "$NAMESPACE" --wait=false
+        - error:
+            timeout: 120s
+            resource:
+              apiVersion: billing.miloapis.com/v1alpha1
+              kind: BillingAccount
+              metadata:
+                name: e2e-cl-account
+        - script:
+            timeout: 10s
+            content: kubectl delete invoicerequest e2e-cl-preview-draft -n "$NAMESPACE" --ignore-not-found
+      catch:
+        - script:
+            content: bash release-account.sh
