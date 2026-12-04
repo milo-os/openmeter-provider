@@ -245,7 +245,9 @@ func (r *BillingAccountReconciler) patchStripeInvoiceStatus(
 	if refreshLink {
 		annotations[InvoiceDocumentFetchedAtAnnotation] = now.UTC().Format(time.RFC3339)
 	}
-	attemptEvent, attempts := r.paymentAttemptEvent(ctx, obj, inv)
+	// An invoice created in Stripe has no StripeInvoice, so its failed
+	// attempts are read from Stripe.
+	attemptEvent, attempts := r.paymentAttemptEvent(ctx, obj, inv, nil)
 	if attempts != "" {
 		annotations[PaymentAttemptsReportedAnnotation] = attempts
 	}
@@ -305,6 +307,7 @@ func projectStripeInvoiceStatus(obj *billingv1alpha1.Invoice, account *billingv1
 		}
 		obj.Status.PaidAt = &metav1.Time{Time: paidAt}
 	}
+	projectStripeInvoiceDetail(&obj.Status, inv)
 
 	ready := metav1.Condition{
 		Type:               billingv1alpha1.InvoiceConditionReady,

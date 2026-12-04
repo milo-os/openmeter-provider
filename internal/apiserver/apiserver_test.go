@@ -63,17 +63,32 @@ func (fakeOpenMeter) QueryMeter(_ context.Context, q openmeter.MeterQuery) ([]op
 	}}, nil
 }
 
+// acmeParent is the user extras Milo forwards for a request made in
+// organization acme.
+var acmeParent = map[string][]string{
+	usagev1alpha1.ParentAPIGroupExtraKey: {"resourcemanager.miloapis.com"},
+	usagev1alpha1.ParentTypeExtraKey:     {"Organization"},
+	usagev1alpha1.ParentNameExtraKey:     {"acme"},
+}
+
 // newHandler builds the server without authentication or authorization
 // (those are Milo's job, and the generic server skips them when unset) and
 // returns its handler, which runs requests as a user in organization acme.
-func newHandler(t *testing.T) http.Handler {
+// objs are in Milo besides acme's billing account and a meter.
+func newHandler(t *testing.T, objs ...client.Object) http.Handler {
+	t.Helper()
+	return newHandlerAs(t, acmeParent, objs...)
+}
+
+// newHandlerAs is newHandler for a user whose request carries extra.
+func newHandlerAs(t *testing.T, extra map[string][]string, objs ...client.Object) http.Handler {
 	t.Helper()
 
 	scheme := runtime.NewScheme()
 	if err := billingv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	milo := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+	milo := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{
 		&billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "organization-acme", Name: "acme-main", UID: types.UID("uid-1")}},
 		&billingv1alpha1.MeterDefinition{
 			ObjectMeta: metav1.ObjectMeta{Name: "cpu-hours"},
@@ -83,7 +98,7 @@ func newHandler(t *testing.T) http.Handler {
 				Measurement: billingv1alpha1.MeterMeasurement{Aggregation: billingv1alpha1.MeterAggregationSum, Unit: "h"},
 			},
 		},
-	).Build()
+	}, objs...)...).Build()
 
 	genericConfig := genericapiserver.NewRecommendedConfig(Codecs)
 	genericConfig.EffectiveVersion = basecompatibility.NewEffectiveVersionFromString("1.35", "", "")
@@ -106,14 +121,7 @@ func newHandler(t *testing.T) http.Handler {
 	// PrepareRun installs the OpenAPI endpoints.
 	handler := server.GenericAPIServer.PrepareRun().Handler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r = r.WithContext(request.WithUser(r.Context(), &user.DefaultInfo{
-			Name: "alice@example.com",
-			Extra: map[string][]string{
-				usagev1alpha1.ParentAPIGroupExtraKey: {"resourcemanager.miloapis.com"},
-				usagev1alpha1.ParentTypeExtraKey:     {"Organization"},
-				usagev1alpha1.ParentNameExtraKey:     {"acme"},
-			},
-		}))
+		r = r.WithContext(request.WithUser(r.Context(), &user.DefaultInfo{Name: "alice@example.com", Extra: extra}))
 		handler.ServeHTTP(w, r)
 	})
 }
@@ -196,12 +204,21 @@ func TestServer_Discovery(t *testing.T) {
 	if err := json.Unmarshal(out, &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.APIResources) != 1 {
+	if len(list.APIResources) != 2 {
 		t.Fatalf("resources = %+v", list.APIResources)
 	}
-	r := list.APIResources[0]
-	if r.Name != "usagequeries" || r.Kind != "UsageQuery" || r.Namespaced || strings.Join(r.Verbs, ",") != "create" {
+	byName := map[string]metav1.APIResource{}
+	for _, r := range list.APIResources {
+		byName[r.Name] = r
+	}
+	if r := byName["usagequeries"]; r.Kind != "UsageQuery" || r.Namespaced || strings.Join(r.Verbs, ",") != "create" {
 		t.Errorf("resource = %+v, want cluster-scoped usagequeries with only create", r)
+	}
+	// Read-only: Milo's IAM has billingaccountledgers.get and .list and
+	// nothing else.
+	if r := byName["billingaccountledgers"]; r.Kind != "BillingAccountLedger" || !r.Namespaced ||
+		r.SingularName != "billingaccountledger" || strings.Join(r.Verbs, ",") != "get,list" {
+		t.Errorf("resource = %+v, want namespaced billingaccountledgers with only get and list", r)
 	}
 }
 
@@ -211,7 +228,210 @@ func TestServer_OpenAPI(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("status = %d: %s", code, out)
 	}
-	if !strings.Contains(string(out), "UsageQuerySpec") {
-		t.Errorf("OpenAPI v3 does not describe UsageQuerySpec")
+	for _, want := range []string{"UsageQuerySpec", "BillingAccountLedgerStatus", "LedgerEntry",
+		"/apis/usage.billing.miloapis.com/v1alpha1/namespaces/{namespace}/billingaccountledgers/{name}"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("OpenAPI v3 does not describe %s", want)
+		}
+	}
+}
+
+const ledgersPath = "/apis/usage.billing.miloapis.com/v1alpha1/namespaces/organization-acme/billingaccountledgers"
+
+// ledgerInvoice is an issued invoice of account, with its total paid in
+// full when paid is set.
+func ledgerInvoice(namespace, account, name, total string, paid bool) *billingv1alpha1.Invoice {
+	issued := metav1.NewTime(time.Date(2026, 11, 1, 1, 12, 0, 0, time.UTC))
+	inv := &billingv1alpha1.Invoice{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Spec:       billingv1alpha1.InvoiceSpec{BillingAccountRef: billingv1alpha1.BillingAccountRef{Name: account}},
+		Status: billingv1alpha1.InvoiceStatus{
+			Phase: billingv1alpha1.InvoicePhaseOpen, CurrencyCode: "USD", Number: "ACME-" + name,
+			Total: total, AmountPaid: "0.00", AmountDue: total, IssuedAt: &issued,
+		},
+	}
+	if paid {
+		at := metav1.NewTime(issued.Add(48 * time.Hour))
+		inv.Status.Phase, inv.Status.AmountPaid, inv.Status.AmountDue, inv.Status.PaidAt = billingv1alpha1.InvoicePhasePaid, total, "0.00", &at
+		inv.Status.Payments = []billingv1alpha1.InvoicePayment{{
+			ID: "inpay_" + name, Status: billingv1alpha1.InvoicePaymentStatusSucceeded, Amount: total, Time: at,
+			Method: &billingv1alpha1.InvoicePaymentMethod{Type: billingv1alpha1.InvoicePaymentMethodCard, Brand: "visa", Last4: "4242"},
+		}}
+	}
+	return inv
+}
+
+// ledgerObjects are two accounts with invoices in organization acme, one
+// without, and another organization's account with the same name as one of
+// acme's.
+func ledgerObjects() []client.Object {
+	return []client.Object{
+		&billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "organization-acme", Name: "acme-second"}},
+		&billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "organization-acme", Name: "acme-new"}},
+		&billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "organization-other", Name: "acme-main"}},
+		ledgerInvoice("organization-acme", "acme-main", "main-1", "100.00", true),
+		ledgerInvoice("organization-acme", "acme-main", "main-2", "40.00", false),
+		ledgerInvoice("organization-acme", "acme-second", "second-1", "7.50", false),
+		ledgerInvoice("organization-other", "acme-main", "other-1", "999.00", false),
+	}
+}
+
+func TestServer_GetBillingAccountLedger(t *testing.T) {
+	h := newHandler(t, ledgerObjects()...)
+	code, out := do(t, h, http.MethodGet, ledgersPath+"/acme-main", nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d: %s", code, out)
+	}
+	var got usagev1alpha1.BillingAccountLedger
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decoding the response: %v", err)
+	}
+	if got.Kind != "BillingAccountLedger" || got.APIVersion != "usage.billing.miloapis.com/v1alpha1" ||
+		got.Name != "acme-main" || got.Namespace != "organization-acme" {
+		t.Errorf("object = %s/%s %s/%s", got.APIVersion, got.Kind, got.Namespace, got.Name)
+	}
+	// Two invoices and the payment of one: what's left is the other. The
+	// second account's invoice, and the other organization's account with
+	// the same name, play no part.
+	s := got.Status
+	if s.Balance != "40.00" || s.Totals.Invoiced != "140.00" || s.Totals.Paid != "100.00" || s.Currency != "USD" || s.BalanceMismatch != "" {
+		t.Errorf("status = %+v", s)
+	}
+	var entries []string
+	for _, e := range s.Entries {
+		entries = append(entries, string(e.Type)+" "+e.InvoiceRef.Name+" "+e.Amount)
+	}
+	want := []string{"Invoice main-1 100.00", "Invoice main-2 40.00", "Payment main-1 -100.00"}
+	if strings.Join(entries, "; ") != strings.Join(want, "; ") {
+		t.Errorf("entries = %v, want %v", entries, want)
+	}
+	if p := s.Entries[2].Payment; p == nil || p.MethodType != "Card" || p.Last4 != "4242" {
+		t.Errorf("payment entry = %+v, want how it was paid", s.Entries[2].Payment)
+	}
+}
+
+func TestServer_GetBillingAccountLedger_NotFound(t *testing.T) {
+	h := newHandler(t, ledgerObjects()...)
+	code, out := do(t, h, http.MethodGet, ledgersPath+"/no-such-account", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404: %s", code, out)
+	}
+	var status metav1.Status
+	if err := json.Unmarshal(out, &status); err != nil || status.Reason != metav1.StatusReasonNotFound ||
+		status.Details == nil || status.Details.Kind != "billingaccountledgers" {
+		t.Errorf("status = %s, want NotFound for billingaccountledgers", out)
+	}
+}
+
+func TestServer_GetBillingAccountLedger_NoInvoices(t *testing.T) {
+	h := newHandler(t, ledgerObjects()...)
+	code, out := do(t, h, http.MethodGet, ledgersPath+"/acme-new", nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d: %s", code, out)
+	}
+	var got usagev1alpha1.BillingAccountLedger
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if s := got.Status; len(s.Entries) != 0 || s.Balance != "0" || s.OpeningBalance != "0" || s.Truncated || s.RetrievedAt.IsZero() {
+		t.Errorf("status = %+v, want an empty ledger", s)
+	}
+}
+
+func TestServer_ListBillingAccountLedgers(t *testing.T) {
+	h := newHandler(t, ledgerObjects()...)
+	code, out := do(t, h, http.MethodGet, ledgersPath, nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d: %s", code, out)
+	}
+	var list usagev1alpha1.BillingAccountLedgerList
+	if err := json.Unmarshal(out, &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Kind != "BillingAccountLedgerList" {
+		t.Errorf("kind = %q", list.Kind)
+	}
+	// One per billing account of the organization, by name, each from its
+	// own invoices.
+	var got []string
+	for _, l := range list.Items {
+		got = append(got, l.Name+"="+l.Status.Balance)
+	}
+	if want := "acme-main=40.00, acme-new=0, acme-second=7.50"; strings.Join(got, ", ") != want {
+		t.Errorf("ledgers = %v, want %s", got, want)
+	}
+}
+
+// Milo authorizes a request in the parent it was made in. Which namespace
+// that parent may read is this server's to check.
+func TestServer_BillingAccountLedgerScope(t *testing.T) {
+	other := "/apis/usage.billing.miloapis.com/v1alpha1/namespaces/organization-other/billingaccountledgers"
+	project := map[string][]string{
+		usagev1alpha1.ParentAPIGroupExtraKey: {"resourcemanager.miloapis.com"},
+		usagev1alpha1.ParentTypeExtraKey:     {"Project"},
+		usagev1alpha1.ParentNameExtraKey:     {"acme-web"},
+	}
+	tests := []struct {
+		name  string
+		extra map[string][]string
+		path  string
+		want  int
+	}{
+		{"an organization can't read another's ledger", acmeParent, other + "/acme-main", http.StatusForbidden},
+		{"an organization can't list another's ledgers", acmeParent, other, http.StatusForbidden},
+		{"a project can't read a ledger", project, ledgersPath + "/acme-main", http.StatusForbidden},
+		{"staff read any organization's ledger", nil, other + "/acme-main", http.StatusOK},
+		{"staff list one organization's ledgers", nil, other, http.StatusOK},
+		{"nobody lists every organization's ledgers", nil, "/apis/usage.billing.miloapis.com/v1alpha1/billingaccountledgers", http.StatusBadRequest},
+		{"an organization's list without a namespace is its own", acmeParent, "/apis/usage.billing.miloapis.com/v1alpha1/billingaccountledgers", http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHandlerAs(t, tt.extra, ledgerObjects()...)
+			code, out := do(t, h, http.MethodGet, tt.path, nil)
+			if code != tt.want {
+				t.Fatalf("status = %d, want %d: %s", code, tt.want, out)
+			}
+			if code == http.StatusOK && strings.Contains(tt.path, "organization-other/") && !strings.Contains(string(out), "999.00") {
+				t.Errorf("the other organization's ledger = %s, want its 999.00 invoice", out)
+			}
+			if code == http.StatusOK && !strings.Contains(tt.path, "organization-other") && strings.Contains(string(out), "999.00") {
+				t.Errorf("an organization's ledgers hold another organization's invoice: %s", out)
+			}
+		})
+	}
+}
+
+func TestServer_BillingAccountLedgerIsReadOnly(t *testing.T) {
+	h := newHandler(t, ledgerObjects()...)
+	body := []byte(`{"apiVersion":"usage.billing.miloapis.com/v1alpha1","kind":"BillingAccountLedger","metadata":{"name":"acme-main"}}`)
+	for _, tt := range []struct{ method, path string }{
+		{http.MethodPost, ledgersPath},
+		{http.MethodPut, ledgersPath + "/acme-main"},
+		{http.MethodDelete, ledgersPath + "/acme-main"},
+		{http.MethodGet, ledgersPath + "?watch=true"},
+	} {
+		if code, out := do(t, h, tt.method, tt.path, body); code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405: %s", tt.method, tt.path, code, out)
+		}
+	}
+}
+
+// kubectl asks for a table.
+func TestServer_BillingAccountLedgerTable(t *testing.T) {
+	h := newHandler(t, ledgerObjects()...)
+	req := httptest.NewRequest(http.MethodGet, ledgersPath, nil)
+	req.Header.Set("Accept", "application/json;as=Table;v=v1;g=meta.k8s.io")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	var table metav1.Table
+	if err := json.Unmarshal(rec.Body.Bytes(), &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Rows) != 3 || len(table.ColumnDefinitions) != 4 || table.ColumnDefinitions[1].Name != "Balance" {
+		t.Errorf("table = %d rows, columns %+v", len(table.Rows), table.ColumnDefinitions)
 	}
 }

@@ -60,6 +60,20 @@ type Invoice struct {
 	PeriodEnd       time.Time
 	DueDate         *time.Time
 	PaidAt          *time.Time
+	// FinalizedAt is when Stripe finalized the invoice, VoidedAt when it was
+	// voided, and MarkedUncollectibleAt when it was written off; each is nil
+	// until it happens.
+	FinalizedAt           *time.Time
+	VoidedAt              *time.Time
+	MarkedUncollectibleAt *time.Time
+	// TotalExcludingTax is Total less tax, nil when Stripe doesn't give it.
+	// Discount is the sum of the invoice's discounts, on its lines and on
+	// the invoice as a whole.
+	TotalExcludingTax *int64
+	Discount          int64
+	// StartingBalance is the customer's balance Stripe carried onto the
+	// invoice: positive for what they already owed, negative for credit.
+	StartingBalance int64
 	// HostedInvoiceURL is "" while the invoice is a draft.
 	HostedInvoiceURL string
 	Metadata         map[string]string
@@ -315,33 +329,51 @@ type apiInvoice struct {
 	HostedInvoiceURL  *string           `json:"hosted_invoice_url"`
 	Metadata          map[string]string `json:"metadata"`
 	StatusTransitions struct {
-		PaidAt *int64 `json:"paid_at"`
+		PaidAt                *int64 `json:"paid_at"`
+		FinalizedAt           *int64 `json:"finalized_at"`
+		VoidedAt              *int64 `json:"voided_at"`
+		MarkedUncollectibleAt *int64 `json:"marked_uncollectible_at"`
 	} `json:"status_transitions"`
+	TotalExcludingTax    *int64 `json:"total_excluding_tax"`
+	TotalDiscountAmounts []struct {
+		Amount int64 `json:"amount"`
+	} `json:"total_discount_amounts"`
+	StartingBalance    int64           `json:"starting_balance"`
 	AttemptCount       int64           `json:"attempt_count"`
 	NextPaymentAttempt *int64          `json:"next_payment_attempt"`
 	PaymentIntent      json.RawMessage `json:"payment_intent"`
 }
 
 func (a apiInvoice) invoice() Invoice {
+	var discount int64
+	for _, d := range a.TotalDiscountAmounts {
+		discount += d.Amount
+	}
 	return Invoice{
-		ID:                 a.ID,
-		Number:             deref(a.Number),
-		Status:             deref(a.Status),
-		Currency:           strings.ToUpper(a.Currency),
-		Total:              a.Total,
-		AmountDue:          a.AmountDue,
-		AmountPaid:         a.AmountPaid,
-		AmountRemaining:    a.AmountRemaining,
-		Created:            unix(a.Created),
-		PeriodStart:        unix(a.PeriodStart),
-		PeriodEnd:          unix(a.PeriodEnd),
-		DueDate:            unixPtr(a.DueDate),
-		PaidAt:             unixPtr(a.StatusTransitions.PaidAt),
-		HostedInvoiceURL:   deref(a.HostedInvoiceURL),
-		Metadata:           a.Metadata,
-		AttemptCount:       a.AttemptCount,
-		NextPaymentAttempt: unixPtr(a.NextPaymentAttempt),
-		PaymentIntentID:    expandableID(a.PaymentIntent),
+		ID:                    a.ID,
+		Number:                deref(a.Number),
+		Status:                deref(a.Status),
+		Currency:              strings.ToUpper(a.Currency),
+		Total:                 a.Total,
+		AmountDue:             a.AmountDue,
+		AmountPaid:            a.AmountPaid,
+		AmountRemaining:       a.AmountRemaining,
+		Created:               unix(a.Created),
+		PeriodStart:           unix(a.PeriodStart),
+		PeriodEnd:             unix(a.PeriodEnd),
+		DueDate:               unixPtr(a.DueDate),
+		PaidAt:                unixPtr(a.StatusTransitions.PaidAt),
+		FinalizedAt:           unixPtr(a.StatusTransitions.FinalizedAt),
+		VoidedAt:              unixPtr(a.StatusTransitions.VoidedAt),
+		MarkedUncollectibleAt: unixPtr(a.StatusTransitions.MarkedUncollectibleAt),
+		TotalExcludingTax:     a.TotalExcludingTax,
+		Discount:              discount,
+		StartingBalance:       a.StartingBalance,
+		HostedInvoiceURL:      deref(a.HostedInvoiceURL),
+		Metadata:              a.Metadata,
+		AttemptCount:          a.AttemptCount,
+		NextPaymentAttempt:    unixPtr(a.NextPaymentAttempt),
+		PaymentIntentID:       expandableID(a.PaymentIntent),
 	}
 }
 

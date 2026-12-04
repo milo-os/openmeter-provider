@@ -1,11 +1,12 @@
 # The usage.billing.miloapis.com aggregated API server: answers UsageQuery
-# from OpenMeter. Milo proxies to it through an APIService (see
-# components/usage-api-registration) after authenticating and authorizing
-# the caller, so it is never exposed outside the cluster.
+# from OpenMeter, and BillingAccountLedger from the account's Invoices. Milo
+# proxies to it through an APIService (see components/usage-api-registration)
+# after authenticating and authorizing the caller, so it is never exposed
+# outside the cluster.
 #
-# It stores nothing (no etcd). It reads BillingAccounts, MeterDefinitions and
-# Projects from Milo through the same server config and Milo kubeconfig as
-# the controller manager (components/milo-integration wires them, plus the
+# It stores nothing (no etcd). It reads BillingAccounts, Invoices,
+# MeterDefinitions and Projects from Milo through the same server config and
+# Milo kubeconfig as the controller manager (components/milo-integration wires them, plus the
 # Milo kubeconfig used to delegate authentication and authorization).
 apiVersion: apps/v1
 kind: Deployment
