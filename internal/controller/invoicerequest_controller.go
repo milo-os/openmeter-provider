@@ -52,7 +52,11 @@ const invoiceRequestControllerName = "invoicerequest"
 //     Offer and the contract's start date, so staff can check it before
 //     anything reaches the customer;
 //   - otherwise: the draft invoice waiting to be issued, if there is one,
-//     or else the charges waiting for later periods, priced by OpenMeter.
+//     or else the charges waiting for later periods, priced by OpenMeter;
+//   - unless the contract was amended and its new fees take effect by the
+//     next invoice: then that invoice, worked out from the amended Offer
+//     and what's left of the current subscription's charges (see
+//     previewOfferChange).
 //
 // A request is done once its phase is Succeeded or Failed; it's never
 // revisited after that.
@@ -146,7 +150,7 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 		}
 		return r.openMeterFailed(ctx, &ir, fmt.Errorf("get customer: %w", err))
 	}
-	return r.previewNextInvoice(ctx, &ir, &account, openmeter.CustomerID(customer.Id))
+	return r.previewNextInvoice(ctx, &ir, &account, be, openmeter.CustomerID(customer.Id))
 }
 
 // previewFirstInvoice works out a contract's first invoice before it
@@ -261,10 +265,16 @@ func isAre(n int) string {
 // passed over: moving an account onto a contract ends its old subscription,
 // whose last hours of usage wait in a draft for the collection period, often
 // at zero, while the contract's own fees have already been invoiced.
+//
+// An amended contract whose new fees take effect by the next invoice (be's
+// OfferChangeAtAnnotation) has none of them pending in OpenMeter yet, so its
+// next invoice is worked out from the amended Offer instead (see
+// previewOfferChange).
 func (r *InvoiceRequestReconciler) previewNextInvoice(
 	ctx context.Context,
 	ir *billingv1alpha1.InvoiceRequest,
 	account *billingv1alpha1.BillingAccount,
+	be *billingv1alpha1.BillingEntitlement,
 	customerID openmeter.CustomerID,
 ) (ctrl.Result, error) {
 	draft, err := r.OpenMeterClient.DraftInvoice(ctx, customerID)
@@ -290,7 +300,14 @@ func (r *InvoiceRequestReconciler) previewNextInvoice(
 	if err != nil {
 		return r.openMeterFailed(ctx, ir, fmt.Errorf("list upcoming fixed charges: %w", err))
 	}
-	held, heldTotal, err := r.heldCharges(ctx, account)
+	heldList, err := r.heldChargeList(ctx, account)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if changeAt, ok := scheduledOfferChange(be, account, r.now()); ok && offerChangeIsNext(changeAt, upcoming, heldList) {
+		return r.previewOfferChange(ctx, ir, account, be, changeAt, upcoming, heldList)
+	}
+	held, heldTotal, err := heldChargeLines(heldList)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -313,13 +330,9 @@ func (r *InvoiceRequestReconciler) previewNextInvoice(
 		"One-time and recurring charges waiting for later billing periods")
 }
 
-// heldCharges are the account's held Charges (see heldChargeList) as
-// preview lines with their total.
-func (r *InvoiceRequestReconciler) heldCharges(ctx context.Context, account *billingv1alpha1.BillingAccount) ([]billingv1alpha1.InvoiceRequestLine, string, error) {
-	held, err := r.heldChargeList(ctx, account)
-	if err != nil {
-		return nil, "", err
-	}
+// heldChargeLines are held Charges (see heldChargeList) as preview lines
+// with their total.
+func heldChargeLines(held []billingv1alpha1.Charge) ([]billingv1alpha1.InvoiceRequestLine, string, error) {
 	var lines []billingv1alpha1.InvoiceRequestLine
 	amounts := []string{"0"}
 	for _, c := range held {
@@ -421,6 +434,18 @@ type firstCharge struct {
 // first billing date after movedAt, charged from startsAt (see
 // contract_catchup.go), which can take in a period already over.
 func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt, movedAt time.Time, invoiceDay int) ([]firstCharge, string, error) {
+	return offerCharges(offer, startsAt, movedAt, startsAt, invoiceDay)
+}
+
+// offerCharges are the charges an Offer's subscription invoices when it
+// starts charging at startsAt, with their total, as firstInvoiceCharges
+// describes. ownDayAnchor is what a subscription billed on the day its
+// contract starts (invoiceDay 0) counts its billing dates from: the
+// contract's start, which is startsAt itself for a first invoice, and stays
+// the anchor when an amendment changes plan later (see previewOfferChange).
+// Both ends of each fee's period count from the anchor (firstPeriodEnd,
+// openmeter.FirstPeriodCharge), never back from the period's end.
+func offerCharges(offer *billingv1alpha1.Offer, startsAt, movedAt, ownDayAnchor time.Time, invoiceDay int) ([]firstCharge, string, error) {
 	var charges []firstCharge
 	var amounts []string
 	for _, sp := range offer.Spec.ServicePricings {
@@ -436,7 +461,7 @@ func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt, movedAt time.Ti
 		case billingv1alpha1.ChargeTypeOneTime:
 		case billingv1alpha1.ChargeTypeRecurring:
 			months = intervalMonths(sp.Spec.Interval)
-			anchor, end = firstPeriodEnd(sp.Spec.Interval, startsAt, latestTime(startsAt, movedAt), invoiceDay)
+			anchor, end = firstPeriodEnd(sp.Spec.Interval, ownDayAnchor, latestTime(startsAt, movedAt), invoiceDay)
 			period = &billingv1alpha1.InvoicePeriod{
 				Start: metav1.NewTime(startsAt),
 				End:   metav1.NewTime(end.Add(-time.Second)),
@@ -504,13 +529,14 @@ func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt, movedAt time.Ti
 }
 
 // firstPeriodEnd is when the first period of a contract fee charged every
-// interval ends, for a contract starting at startsAt that the account moves
-// onto at movedAt: the first of its billing dates after movedAt, or after
-// startsAt when that's later. anchor is the date its billing dates are
-// counted from: startsAt, or, for a contract billed on a set day
-// (invoiceDay above 0), that day in January 2025, so quarterly and annual
-// fees bill in January, April, July and October, and January.
-func firstPeriodEnd(interval billingv1alpha1.ChargeInterval, startsAt, movedAt time.Time, invoiceDay int) (anchor, end time.Time) {
+// interval ends, once the account is on it at movedAt: the first of its
+// billing dates after movedAt. anchor is the date its billing dates are
+// counted from: ownDayAnchor, the contract's start, or, for a contract
+// billed on a set day (invoiceDay above 0), that day in January 2025, so
+// quarterly and annual fees bill in January, April, July and October, and
+// January. Billing dates step forward from the anchor, clamped to each
+// month's last day (feeEndsAt).
+func firstPeriodEnd(interval billingv1alpha1.ChargeInterval, ownDayAnchor, movedAt time.Time, invoiceDay int) (anchor, end time.Time) {
 	if invoiceDay > 0 {
 		end = nextBillingDate(movedAt, invoiceDay, interval)
 		if !end.After(movedAt) {
@@ -519,8 +545,8 @@ func firstPeriodEnd(interval billingv1alpha1.ChargeInterval, startsAt, movedAt t
 		return billingAnchorOn(invoiceDay), end
 	}
 	for periods := int32(1); ; periods++ {
-		if end = feeEndsAt(startsAt, interval, periods); end.After(movedAt) {
-			return startsAt, end
+		if end = feeEndsAt(ownDayAnchor, interval, periods); end.After(movedAt) {
+			return ownDayAnchor, end
 		}
 	}
 }
