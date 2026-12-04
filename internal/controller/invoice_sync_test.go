@@ -192,6 +192,22 @@ func TestInvoicePeriodLeavesOutCharges(t *testing.T) {
 			wantEnd:   issued,
 		},
 		{
+			name: "a contract's catch-up line starts the billing period",
+			inv: om.Invoice{
+				Period: &om.Period{From: day(12, 2), To: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)},
+				Lines: &[]om.InvoiceLine{
+					{
+						ManagedBy: om.InvoiceLineManagedByManual,
+						Period:    om.Period{From: day(12, 2), To: day(12, 4).Add(17 * time.Hour)},
+						Metadata:  &om.Metadata{openmeter.CatchUpMetadataKey: "fee-1"},
+					},
+					line(om.InvoiceLineManagedBySubscription, day(12, 4).Add(17*time.Hour), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)),
+				},
+			},
+			wantStart: day(12, 2),
+			wantEnd:   time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC),
+		},
+		{
 			name: "deleted lines are left out",
 			inv: om.Invoice{
 				Period: &om.Period{From: day(10, 1), To: day(12, 1)},

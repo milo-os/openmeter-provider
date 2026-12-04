@@ -177,7 +177,9 @@ func invoiceObjectName(accountName string, start time.Time, id string) string {
 // stretch it far past the billing period (a weekly invoice once read 1
 // October 2026 to 1 January 2028). So when inv's lines were fetched, the
 // period is the span of the lines OpenMeter manages (its subscription's
-// and its own), leaving out manual lines, which are charges. An invoice
+// and its own), leaving out manual lines, which are charges, but not a
+// contract's catch-up lines: those charge the contract's first days, before
+// its subscription started, so the period starts with the contract. An invoice
 // with only manual lines on it, such as a charge invoiced on its own, is
 // for the moment it was issued, as an invoice created in Stripe is. Lines
 // keep their own service periods, which are what Stripe reads.
@@ -189,7 +191,7 @@ func invoiceBillingPeriod(inv om.Invoice) (from, to time.Time, ok bool) {
 		lines := openmeter.LineItems(inv)
 		found := false
 		for _, line := range lines {
-			if line.ManagedBy == om.InvoiceLineManagedByManual {
+			if line.ManagedBy == om.InvoiceLineManagedByManual && lineMetadata(line.Metadata)[openmeter.CatchUpMetadataKey] == "" {
 				continue
 			}
 			if !found || line.Period.From.Before(from) {
