@@ -432,21 +432,23 @@ type firstCharge struct {
 // prorated as OpenMeter prorates it. Names match the Offer's plan (see
 // addFlatFee). Usage isn't included.
 func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoiceDay int) ([]firstCharge, string, error) {
-	var firstPeriodEnd func(billingv1alpha1.ChargeInterval) time.Time
+	// A contract billed on its own day is anchored at its start; one billed
+	// on the invoice day, at that day in January 2025
+	// (subscriptionBillingAnchor).
+	anchor := startsAt
 	if invoiceDay > 0 {
-		firstPeriodEnd = func(interval billingv1alpha1.ChargeInterval) time.Time {
-			return nextBillingDate(startsAt, invoiceDay, interval)
-		}
+		anchor = time.Date(2025, time.January, invoiceDay, 0, 0, 0, 0, time.UTC)
 	}
-	return offerCharges(offer, startsAt, firstPeriodEnd)
+	return offerCharges(offer, startsAt, anchor)
 }
 
 // offerCharges are the charges an Offer's subscription starting at
 // startsAt invoices then, with their total, as firstInvoiceCharges
-// describes. firstPeriodEnd, when set, is where a Recurring fee's first
-// period ends, by its interval: a date after startsAt makes that period
-// short, prorated; otherwise, or unset, the first period is whole.
-func offerCharges(offer *billingv1alpha1.Offer, startsAt time.Time, firstPeriodEnd func(billingv1alpha1.ChargeInterval) time.Time) ([]firstCharge, string, error) {
+// describes, for a subscription whose billing periods count from anchor. A
+// Recurring fee's first period is the part from startsAt of its anchored
+// period (anchoredPeriod), prorated by that period's length when it's
+// shorter.
+func offerCharges(offer *billingv1alpha1.Offer, startsAt, anchor time.Time) ([]firstCharge, string, error) {
 	var charges []firstCharge
 	var amounts []string
 	for _, sp := range offer.Spec.ServicePricings {
@@ -460,14 +462,9 @@ func offerCharges(offer *billingv1alpha1.Offer, startsAt time.Time, firstPeriodE
 		switch sp.Spec.ChargeType {
 		case billingv1alpha1.ChargeTypeOneTime:
 		case billingv1alpha1.ChargeTypeRecurring:
-			months := intervalMonths(sp.Spec.Interval)
-			end = startsAt.AddDate(0, months, 0)
-			if firstPeriodEnd != nil {
-				if next := firstPeriodEnd(sp.Spec.Interval); next.After(startsAt) {
-					end = next
-				}
-			}
-			part, whole = end.Sub(startsAt), end.Sub(end.AddDate(0, -months, 0))
+			var from time.Time
+			from, end = anchoredPeriod(anchor, startsAt, sp.Spec.Interval)
+			part, whole = end.Sub(startsAt), end.Sub(from)
 			period = &billingv1alpha1.InvoicePeriod{
 				Start: metav1.NewTime(startsAt),
 				End:   metav1.NewTime(end.Add(-time.Second)),

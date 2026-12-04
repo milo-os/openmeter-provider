@@ -86,9 +86,15 @@ func queuedCrossConnect() om.InvoiceLine {
 
 func previewAmended(t *testing.T, omc *fakeInvoicingClient, objs ...client.Object) (*billingv1alpha1.InvoiceRequest, string) {
 	t.Helper()
+	return previewAmendedAt(t, amendedNow, omc, objs...)
+}
+
+// previewAmendedAt previews amendedOffer's account at now.
+func previewAmendedAt(t *testing.T, now time.Time, omc *fakeInvoicingClient, objs ...client.Object) (*billingv1alpha1.InvoiceRequest, string) {
+	t.Helper()
 	objs = append(objs, usdAccount(), amendedOffer(), invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
 	r := newInvoiceRequestReconciler(t, omc, objs...)
-	r.Now = func() time.Time { return amendedNow }
+	r.Now = func() time.Time { return now }
 	ir, err := reconcileInvoiceRequest(r)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -261,22 +267,102 @@ func TestInvoiceRequest_PreviewAnAmendedContractBilledOnTheInvoiceDay(t *testing
 	})
 }
 
-func TestNextAnchoredDate(t *testing.T) {
-	anchor := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+// Periods anchored at the end of a month keep the anchor's day wherever the
+// month has it, and both ends of a period count from the anchor: the
+// quarter of a contract anchored on 31 January is 31 January to 30 April,
+// 89 days, not 30 January to 30 April.
+func TestAnchoredPeriod(t *testing.T) {
+	date := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+	jan31, feb29 := date(2026, time.January, 31), date(2028, time.February, 29)
 	for _, tt := range []struct {
-		t        time.Time
-		interval billingv1alpha1.ChargeInterval
-		want     time.Time
+		anchor, t time.Time
+		interval  billingv1alpha1.ChargeInterval
+		from, to  time.Time
 	}{
-		{time.Date(2026, time.February, 10, 0, 0, 0, 0, time.UTC), billingv1alpha1.ChargeIntervalMonthly, time.Date(2026, time.February, 28, 0, 0, 0, 0, time.UTC)},
-		// A boundary itself moves on to the next.
-		{time.Date(2026, time.February, 28, 0, 0, 0, 0, time.UTC), billingv1alpha1.ChargeIntervalMonthly, time.Date(2026, time.March, 31, 0, 0, 0, 0, time.UTC)},
-		{time.Date(2026, time.May, 1, 0, 0, 0, 0, time.UTC), billingv1alpha1.ChargeIntervalQuarterly, time.Date(2026, time.July, 31, 0, 0, 0, 0, time.UTC)},
-		{time.Date(2028, time.March, 1, 0, 0, 0, 0, time.UTC), billingv1alpha1.ChargeIntervalAnnual, time.Date(2029, time.January, 31, 0, 0, 0, 0, time.UTC)},
-		{time.Date(2025, time.March, 1, 0, 0, 0, 0, time.UTC), billingv1alpha1.ChargeIntervalMonthly, anchor},
+		{jan31, date(2026, time.February, 10), billingv1alpha1.ChargeIntervalMonthly, jan31, date(2026, time.February, 28)},
+		// A boundary starts the period after it.
+		{jan31, date(2026, time.February, 28), billingv1alpha1.ChargeIntervalMonthly, date(2026, time.February, 28), date(2026, time.March, 31)},
+		{jan31, date(2026, time.February, 28), billingv1alpha1.ChargeIntervalQuarterly, jan31, date(2026, time.April, 30)},
+		{jan31, date(2026, time.May, 1), billingv1alpha1.ChargeIntervalQuarterly, date(2026, time.April, 30), date(2026, time.July, 31)},
+		{jan31, date(2028, time.March, 1), billingv1alpha1.ChargeIntervalAnnual, date(2028, time.January, 31), date(2029, time.January, 31)},
+		{feb29, date(2028, time.August, 29), billingv1alpha1.ChargeIntervalAnnual, feb29, date(2029, time.February, 28)},
+		{feb29, date(2029, time.March, 1), billingv1alpha1.ChargeIntervalAnnual, date(2029, time.February, 28), date(2030, time.February, 28)},
+		// Before the anchor, the periods leading up to it.
+		{jan31, date(2025, time.December, 31), billingv1alpha1.ChargeIntervalMonthly, date(2025, time.December, 31), jan31},
+		{jan31, date(2025, time.December, 30), billingv1alpha1.ChargeIntervalQuarterly, date(2025, time.October, 31), jan31},
 	} {
-		if got := nextAnchoredDate(anchor, tt.t, tt.interval); !got.Equal(tt.want) {
-			t.Errorf("nextAnchoredDate(%s, %s) = %s, want %s", tt.t.Format(time.DateOnly), tt.interval, got, tt.want)
+		from, to := anchoredPeriod(tt.anchor, tt.t, tt.interval)
+		if !from.Equal(tt.from) || !to.Equal(tt.to) {
+			t.Errorf("anchoredPeriod(%s, %s, %s) = %s to %s, want %s to %s", tt.anchor.Format(time.DateOnly), tt.t.Format(time.DateOnly),
+				tt.interval, from.Format(time.DateOnly), to.Format(time.DateOnly), tt.from.Format(time.DateOnly), tt.to.Format(time.DateOnly))
 		}
 	}
+}
+
+// An amended contract anchored at the end of a month prorates each fee by
+// its own anchored period, not one stepped back from the period's end.
+func TestInvoiceRequest_PreviewAnAmendmentAnchoredAtTheEndOfAMonth(t *testing.T) {
+	date := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+	anchoredAt := func(start, changeAt time.Time) *billingv1alpha1.BillingEntitlement {
+		be := amendedEntitlement(changeAt)
+		be.Spec.Contract.StartsAt = metav1.NewTime(start)
+		be.Annotations[ContractStartedAnnotation] = start.Format(time.RFC3339)
+		return be
+	}
+
+	t.Run("a quarter from 31 January is 89 days", func(t *testing.T) {
+		feb28 := date(2026, time.February, 28)
+		ir, _ := previewAmendedAt(t, date(2026, time.February, 20), &fakeInvoicingClient{},
+			anchoredAt(date(2026, time.January, 31), feb28))
+
+		// DDoS protection's quarter is 31 January to 30 April, 89 days, of
+		// which 61 are from the change: 2400.00 × 61/89, not × 61/90
+		// (1626.67). The year to 31 January is 337 of 365 days. The months
+		// run to the 31st again once the month has one.
+		assertLines(t, ir.Status.Lines, []wantLine{
+			{"Cross connect: 1 port × $300.00", "300.00", feb28, date(2026, time.March, 31)},
+			{"Rack space: 2 rack × $1800.00", "3600.00", feb28, date(2026, time.March, 31)},
+			{"DDoS protection", "1644.94", feb28, date(2026, time.April, 30)},
+			{"Enterprise support", "16619.18", feb28, date(2027, time.January, 31)},
+		})
+		if ir.Status.Total != "22164.12" {
+			t.Errorf("total = %s, want 22164.12", ir.Status.Total)
+		}
+	})
+
+	t.Run("a year from 29 February is 365 days", func(t *testing.T) {
+		aug29 := date(2028, time.August, 29)
+		ir, _ := previewAmendedAt(t, date(2028, time.August, 20), &fakeInvoicingClient{},
+			anchoredAt(date(2028, time.February, 29), aug29))
+
+		// Enterprise support's year is 29 February 2028 to 28 February 2029,
+		// 365 days, of which 183 are from the change: 18000.00 × 183/365,
+		// not × 183/366 (9000.00). The quarter from the change is whole.
+		assertLines(t, ir.Status.Lines, []wantLine{
+			{"Cross connect: 1 port × $300.00", "300.00", aug29, date(2028, time.September, 29)},
+			{"Rack space: 2 rack × $1800.00", "3600.00", aug29, date(2028, time.September, 29)},
+			{"DDoS protection", "2400.00", aug29, date(2028, time.November, 29)},
+			{"Enterprise support", "9024.66", aug29, date(2029, time.February, 28)},
+		})
+	})
+}
+
+// A contract billed on its own day from the 31st is first invoiced for
+// the month to the next month's last day, not to the 3rd of the month
+// after.
+func TestInvoiceRequest_PreviewAContractStartingOnThe31st(t *testing.T) {
+	jan31 := time.Date(2027, time.January, 31, 0, 0, 0, 0, time.UTC)
+	r := newInvoiceRequestReconciler(t, &fakeInvoicingClient{}, usdAccount(), contractOffer(), contractEntitlementFor(jan31),
+		invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
+	ir, err := reconcileInvoiceRequest(r)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
+	if ir.Status.Total != "2400.00" || len(ir.Status.Lines) != 2 {
+		t.Fatalf("status = %+v, want the setup fee and a whole month, 2400.00", ir.Status)
+	}
+	assertLines(t, ir.Status.Lines[1:], []wantLine{
+		{"Dedicated server", "900.00", jan31, time.Date(2027, time.February, 28, 0, 0, 0, 0, time.UTC)},
+	})
 }

@@ -151,8 +151,7 @@ func (r *InvoiceRequestReconciler) previewOfferChange(
 		anchor = subscriptionBillingAnchor(account)
 		invoiceDay = anchor.Day()
 	}
-	charges, chargesTotal, err := offerCharges(offerFeesFrom(&offer, be.Spec.Contract.StartsAt.UTC(), invoiceDay, changeAt), changeAt,
-		func(interval billingv1alpha1.ChargeInterval) time.Time { return nextAnchoredDate(anchor, changeAt, interval) })
+	charges, chargesTotal, err := offerCharges(offerFeesFrom(&offer, be.Spec.Contract.StartsAt.UTC(), invoiceDay, changeAt), changeAt, anchor)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, ir, billingv1alpha1.InvoiceRequestReasonFailed, err.Error())
 	}
@@ -233,22 +232,29 @@ func offerFeesFrom(offer *billingv1alpha1.Offer, startsAt time.Time, invoiceDay 
 	return out
 }
 
-// nextAnchoredDate is the first billing date after t of a fee charged every
-// interval on a subscription anchored at anchor: the anchor, or a whole
-// number of intervals on from it, on the anchor's day of the month, or the
-// month's last day when it's shorter (feeEndsAt), as OpenMeter counts a
-// rate card's periods from the subscription's billing anchor.
-func nextAnchoredDate(anchor, t time.Time, interval billingv1alpha1.ChargeInterval) time.Time {
+// anchoredPeriod is the period of a fee charged every interval, on a
+// subscription anchored at anchor, that t falls in: from <= t < to. Both
+// ends are a whole number of intervals from the anchor, on the anchor's day
+// of the month or the month's last day when it's shorter (feeEndsAt), as
+// OpenMeter counts a rate card's periods from the subscription's billing
+// anchor. Each is stepped from the anchor itself, never from the other end:
+// a contract anchored on 31 January has a quarter of 31 January to 30
+// April, where three months back from 30 April would be 30 January.
+func anchoredPeriod(anchor, t time.Time, interval billingv1alpha1.ChargeInterval) (from, to time.Time) {
 	anchor, t = anchor.UTC(), t.UTC()
+	step := intervalMonths(interval)
 	months := (t.Year()-anchor.Year())*12 + int(t.Month()-anchor.Month())
-	// Start a period short of t rather than counting every one from the
-	// anchor.
-	periods := max(months/intervalMonths(interval)-1, 0)
-	for {
-		date := feeEndsAt(anchor, interval, int32(periods))
-		if date.After(t) {
-			return date
-		}
-		periods++
+	// A whole number of intervals near t, rounded down; the loops settle it.
+	n := months / step
+	if months < 0 && months%step != 0 {
+		n--
 	}
+	at := func(n int) time.Time { return feeEndsAt(anchor, interval, int32(n)) }
+	for at(n).After(t) {
+		n--
+	}
+	for !at(n + 1).After(t) {
+		n++
+	}
+	return at(n), at(n + 1)
 }
