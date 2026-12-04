@@ -52,7 +52,11 @@ const invoiceRequestControllerName = "invoicerequest"
 //     Offer and the contract's start date, so staff can check it before
 //     anything reaches the customer;
 //   - otherwise: the draft invoice waiting to be issued, if there is one,
-//     or else the charges waiting for later periods, priced by OpenMeter.
+//     or else the charges waiting for later periods, priced by OpenMeter;
+//   - unless the contract was amended and its new fees take effect by the
+//     next invoice: then that invoice, worked out from the amended Offer
+//     and what's left of the current subscription's charges (see
+//     previewOfferChange).
 //
 // A request is done once its phase is Succeeded or Failed; it's never
 // revisited after that.
@@ -146,7 +150,7 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 		}
 		return r.openMeterFailed(ctx, &ir, fmt.Errorf("get customer: %w", err))
 	}
-	return r.previewNextInvoice(ctx, &ir, &account, openmeter.CustomerID(customer.Id))
+	return r.previewNextInvoice(ctx, &ir, &account, be, openmeter.CustomerID(customer.Id))
 }
 
 // previewFirstInvoice works out a contract's first invoice before it
@@ -264,10 +268,16 @@ func isAre(n int) string {
 // passed over: moving an account onto a contract ends its old subscription,
 // whose last hours of usage wait in a draft for the collection period, often
 // at zero, while the contract's own fees have already been invoiced.
+//
+// An amended contract whose new fees take effect by the next invoice (be's
+// OfferChangeAtAnnotation) has none of them pending in OpenMeter yet, so its
+// next invoice is worked out from the amended Offer instead (see
+// previewOfferChange).
 func (r *InvoiceRequestReconciler) previewNextInvoice(
 	ctx context.Context,
 	ir *billingv1alpha1.InvoiceRequest,
 	account *billingv1alpha1.BillingAccount,
+	be *billingv1alpha1.BillingEntitlement,
 	customerID openmeter.CustomerID,
 ) (ctrl.Result, error) {
 	draft, err := r.OpenMeterClient.DraftInvoice(ctx, customerID)
@@ -293,7 +303,14 @@ func (r *InvoiceRequestReconciler) previewNextInvoice(
 	if err != nil {
 		return r.openMeterFailed(ctx, ir, fmt.Errorf("list upcoming fixed charges: %w", err))
 	}
-	held, heldTotal, err := r.heldCharges(ctx, account)
+	heldList, err := r.heldChargeList(ctx, account)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if changeAt, ok := scheduledOfferChange(be, account, r.now()); ok && offerChangeIsNext(changeAt, upcoming, heldList) {
+		return r.previewOfferChange(ctx, ir, account, be, changeAt, upcoming, heldList)
+	}
+	held, heldTotal, err := heldChargeLines(heldList)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -316,13 +333,9 @@ func (r *InvoiceRequestReconciler) previewNextInvoice(
 		"One-time and recurring charges waiting for later billing periods")
 }
 
-// heldCharges are the account's held Charges (see heldChargeList) as
-// preview lines with their total.
-func (r *InvoiceRequestReconciler) heldCharges(ctx context.Context, account *billingv1alpha1.BillingAccount) ([]billingv1alpha1.InvoiceRequestLine, string, error) {
-	held, err := r.heldChargeList(ctx, account)
-	if err != nil {
-		return nil, "", err
-	}
+// heldChargeLines are held Charges (see heldChargeList) as preview lines
+// with their total.
+func heldChargeLines(held []billingv1alpha1.Charge) ([]billingv1alpha1.InvoiceRequestLine, string, error) {
 	var lines []billingv1alpha1.InvoiceRequestLine
 	amounts := []string{"0"}
 	for _, c := range held {
@@ -419,6 +432,21 @@ type firstCharge struct {
 // prorated as OpenMeter prorates it. Names match the Offer's plan (see
 // addFlatFee). Usage isn't included.
 func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoiceDay int) ([]firstCharge, string, error) {
+	var firstPeriodEnd func(billingv1alpha1.ChargeInterval) time.Time
+	if invoiceDay > 0 {
+		firstPeriodEnd = func(interval billingv1alpha1.ChargeInterval) time.Time {
+			return nextBillingDate(startsAt, invoiceDay, interval)
+		}
+	}
+	return offerCharges(offer, startsAt, firstPeriodEnd)
+}
+
+// offerCharges are the charges an Offer's subscription starting at
+// startsAt invoices then, with their total, as firstInvoiceCharges
+// describes. firstPeriodEnd, when set, is where a Recurring fee's first
+// period ends, by its interval: a date after startsAt makes that period
+// short, prorated; otherwise, or unset, the first period is whole.
+func offerCharges(offer *billingv1alpha1.Offer, startsAt time.Time, firstPeriodEnd func(billingv1alpha1.ChargeInterval) time.Time) ([]firstCharge, string, error) {
 	var charges []firstCharge
 	var amounts []string
 	for _, sp := range offer.Spec.ServicePricings {
@@ -434,8 +462,8 @@ func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoi
 		case billingv1alpha1.ChargeTypeRecurring:
 			months := intervalMonths(sp.Spec.Interval)
 			end = startsAt.AddDate(0, months, 0)
-			if invoiceDay > 0 {
-				if next := nextBillingDate(startsAt, invoiceDay, sp.Spec.Interval); next.After(startsAt) {
+			if firstPeriodEnd != nil {
+				if next := firstPeriodEnd(sp.Spec.Interval); next.After(startsAt) {
 					end = next
 				}
 			}
