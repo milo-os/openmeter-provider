@@ -101,7 +101,9 @@ func TestListCustomerInvoices(t *testing.T) {
 				"total":180000,"amount_due":150000,"amount_paid":50000,"amount_remaining":100000,
 				"created":1762171200,"period_start":1762171200,"period_end":1762171200,
 				"due_date":1764763200,"hosted_invoice_url":"https://invoice.stripe.com/i/manual",
-				"metadata":{"note":"replaces ABC-0001"},"status_transitions":{"paid_at":null}}]}`))
+				"metadata":{"note":"replaces ABC-0001"},"starting_balance":-2500,
+				"total_excluding_tax":165000,"total_discount_amounts":[{"amount":10000},{"amount":5000}],
+				"status_transitions":{"paid_at":null,"finalized_at":1762174800,"voided_at":null,"marked_uncollectible_at":1764849600}}]}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"has_more":false,"data":[{
@@ -124,6 +126,19 @@ func TestListCustomerInvoices(t *testing.T) {
 		manual.DueDate == nil || !manual.DueDate.Equal(due) || manual.PaidAt != nil ||
 		manual.HostedInvoiceURL != "https://invoice.stripe.com/i/manual" {
 		t.Errorf("manual invoice = %+v", manual)
+	}
+	// What the same response says about the invoice's dates and amounts.
+	if manual.FinalizedAt == nil || !manual.FinalizedAt.Equal(time.Unix(1762174800, 0)) || manual.VoidedAt != nil ||
+		manual.MarkedUncollectibleAt == nil || !manual.MarkedUncollectibleAt.Equal(time.Unix(1764849600, 0)) {
+		t.Errorf("manual invoice's dates = finalized %v, voided %v, uncollectible %v",
+			manual.FinalizedAt, manual.VoidedAt, manual.MarkedUncollectibleAt)
+	}
+	if manual.TotalExcludingTax == nil || *manual.TotalExcludingTax != 165000 || manual.Discount != 15000 || manual.StartingBalance != -2500 {
+		t.Errorf("manual invoice's amounts = excluding tax %v, discount %d, starting balance %d",
+			manual.TotalExcludingTax, manual.Discount, manual.StartingBalance)
+	}
+	if draft := got[1]; draft.FinalizedAt != nil || draft.TotalExcludingTax != nil {
+		t.Errorf("draft invoice = %+v, want no dates or amounts Stripe didn't give", draft)
 	}
 	if draft := got[1]; draft.Status != InvoiceStatusDraft || draft.Number != "" || draft.DueDate != nil ||
 		draft.Metadata[MetadataOpenMeterInvoiceID] != "01OM" {

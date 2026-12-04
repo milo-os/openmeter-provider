@@ -75,6 +75,10 @@ const (
 	// lineMetadataPricingUnit goes on a charge's Stripe line, as
 	// datum_pricing_unit, when the charge says what its price is per.
 	lineMetadataPricingUnit = "pricing_unit"
+	// lineMetadataCharge goes on a charge's Stripe line, as datum_charge:
+	// the Charge's namespace/name. It's also how the Invoice projection
+	// knows the line is a staff charge (see writerLineSource).
+	lineMetadataCharge = "charge"
 )
 
 // InvoiceWriter is the invoice writer's configuration for

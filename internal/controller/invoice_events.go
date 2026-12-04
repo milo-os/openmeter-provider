@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 
 	"go.miloapis.com/openmeter-provider/internal/stripe"
 )
@@ -240,10 +241,19 @@ func greater(a, b string) bool {
 // Only an attempt on an invoice that's still open is reported: if the
 // invoice is paid or closed, the attempt succeeded or collection stopped,
 // which the status events cover.
+//
+// What came of the attempt is taken from si, the invoice writer's
+// StripeInvoice for the invoice, when its newest payment is a failure this
+// provider hasn't projected yet (see newlyFailedPayment). Otherwise it's
+// read from Stripe, as it is for an invoice with no StripeInvoice (si nil):
+// one OpenMeter's Stripe app wrote, or one created in Stripe. The count of
+// attempts, which is what keeps each from being recorded twice, is Stripe's
+// either way.
 func (r *BillingAccountReconciler) paymentAttemptEvent(
 	ctx context.Context,
 	obj *billingv1alpha1.Invoice,
 	inStripe *stripe.Invoice,
+	si *stripev1alpha1.StripeInvoice,
 ) (*invoiceEvent, string) {
 	if inStripe == nil {
 		return nil, ""
@@ -271,6 +281,30 @@ func (r *BillingAccountReconciler) paymentAttemptEvent(
 		return nil, current
 	}
 
+	amount := stripe.FormatAmount(inStripe.AmountRemaining, inStripe.Currency)
+	next := ""
+	if inStripe.NextPaymentAttempt != nil {
+		next = billingv1alpha1.EventTime(*inStripe.NextPaymentAttempt)
+	}
+	failed := func(reason billingv1alpha1.DeclineReason) *invoiceEvent {
+		return &invoiceEvent{
+			reason:    billingv1alpha1.EventReasonInvoicePaymentFailed,
+			eventType: corev1.EventTypeWarning,
+			message:   "Payment failed.",
+			detail: invoiceEventDetail(obj, inStripe.Currency,
+				billingv1alpha1.EventAnnotationAmount, amount,
+				billingv1alpha1.EventAnnotationDeclineReason, string(reason),
+				billingv1alpha1.EventAnnotationNextAttempt, next),
+		}
+	}
+	if payment := newlyFailedPayment(obj, si); payment != nil {
+		reason := billingv1alpha1.DeclineReason(payment.FailureReason)
+		if reason == "" {
+			reason = billingv1alpha1.DeclineReasonDeclined
+		}
+		return failed(reason), current
+	}
+
 	attempt, err := r.Stripe.LatestPaymentAttempt(ctx, *inStripe)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "reading the invoice's latest payment attempt failed; will look again on the next sync",
@@ -287,7 +321,6 @@ func (r *BillingAccountReconciler) paymentAttemptEvent(
 		}
 	}
 
-	amount := stripe.FormatAmount(inStripe.AmountRemaining, inStripe.Currency)
 	if attempt != nil && attempt.Status == stripe.PaymentIntentRequiresAction {
 		return &invoiceEvent{
 			reason:    billingv1alpha1.EventReasonInvoicePaymentActionRequired,
@@ -296,19 +329,38 @@ func (r *BillingAccountReconciler) paymentAttemptEvent(
 			detail:    invoiceEventDetail(obj, inStripe.Currency, billingv1alpha1.EventAnnotationAmount, amount),
 		}, current
 	}
-	next := ""
-	if inStripe.NextPaymentAttempt != nil {
-		next = billingv1alpha1.EventTime(*inStripe.NextPaymentAttempt)
+	return failed(declineReason(attempt)), current
+}
+
+// newlyFailedPayment returns the newest payment on si, the invoice's
+// StripeInvoice, when it says how the attempt Stripe has just counted
+// failed: it's Failed, and obj.status doesn't hold that same failure yet.
+// It returns nil when the StripeInvoice can't say, and the attempt has to
+// be read from Stripe:
+//
+//   - The newest payment isn't Failed. stripe-provider reports a payment
+//     that's still processing, and one waiting on the card holder (3-D
+//     Secure), as Pending alike, and only Stripe tells them apart; or it
+//     hasn't caught up with the attempt yet.
+//   - obj.status already holds the failure, from an earlier sync. Either
+//     the StripeInvoice hasn't caught up with the new attempt, or the
+//     attempt failed again without a charge, which leaves the payment's
+//     time as it was.
+func newlyFailedPayment(obj *billingv1alpha1.Invoice, si *stripev1alpha1.StripeInvoice) *stripev1alpha1.StripeInvoicePayment {
+	if si == nil || len(si.Status.Payments) == 0 {
+		return nil
 	}
-	return &invoiceEvent{
-		reason:    billingv1alpha1.EventReasonInvoicePaymentFailed,
-		eventType: corev1.EventTypeWarning,
-		message:   "Payment failed.",
-		detail: invoiceEventDetail(obj, inStripe.Currency,
-			billingv1alpha1.EventAnnotationAmount, amount,
-			billingv1alpha1.EventAnnotationDeclineReason, string(declineReason(attempt)),
-			billingv1alpha1.EventAnnotationNextAttempt, next),
-	}, current
+	newest := &si.Status.Payments[len(si.Status.Payments)-1]
+	if newest.Status != stripev1alpha1.StripeInvoicePaymentStatusFailed {
+		return nil
+	}
+	for _, seen := range obj.Status.Payments {
+		if seen.ID == newest.ID && seen.Status == billingv1alpha1.InvoicePaymentStatusFailed &&
+			seen.Time.Equal(&newest.Time) && string(seen.FailureReason) == newest.FailureReason {
+			return nil
+		}
+	}
+	return newest
 }
 
 // declineReason maps Stripe's error on a failed payment onto billing's

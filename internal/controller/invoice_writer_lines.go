@@ -227,7 +227,7 @@ func (r *BillingAccountReconciler) chargeWriterLine(ctx context.Context, line om
 		Metadata: map[string]string{
 			lineMetadataServicePricing: pricing.Name,
 			lineMetadataOpenMeterLine:  line.Id,
-			"charge":                   ref,
+			lineMetadataCharge:         ref,
 			"charge_uid":               string(charge.UID),
 		},
 	}
