@@ -57,17 +57,24 @@ func (r *InvoiceRequestReconciler) previewContractDraft(
 
 	startsAt := draft.StartsAt.UTC()
 	starts := startsAt.Format(time.DateOnly)
-	invoiceDay := 0
-	if draft.BillingDay == billingv1alpha1.ContractBillingDayInvoiceDay {
-		invoiceDay = subscriptionBillingAnchor(account).Day()
-	}
-	charges, total, err := firstInvoiceCharges(&offer, startsAt, invoiceDay)
+	invoiceDay := contractSetBillingDay(&billingv1alpha1.BillingContract{
+		BillingDay: draft.BillingDay, BillingDayOfMonth: draft.BillingDayOfMonth,
+	}, subscriptionBillingAnchor(account).Day())
+	// A contract set after its start is charged from it, and invoiced
+	// shortly after it's set (see contract_catchup.go).
+	now := r.now()
+	charges, total, err := firstInvoiceCharges(&offer, startsAt, now, invoiceDay)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, ir, billingv1alpha1.InvoiceRequestReasonFailed, err.Error())
 	}
+	started := startsAt.Before(now)
 	if len(charges) == 0 {
 		return ctrl.Result{}, r.succeed(ctx, ir, account.Spec.CurrencyCode, nil, "0",
 			fmt.Sprintf("The draft contract has no one-time or recurring charges to invoice when it starts on %s", starts))
+	}
+	if started {
+		return r.previewFirstInvoiceResult(ctx, ir, account, charges, total,
+			fmt.Sprintf("The draft contract's first invoice, charged from %s and sent shortly after it's published", starts))
 	}
 	return r.previewFirstInvoiceResult(ctx, ir, account, charges, total,
 		fmt.Sprintf("The draft contract's first invoice, sent when it starts on %s if it's published", starts))

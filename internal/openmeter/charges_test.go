@@ -269,3 +269,60 @@ func TestInvoiceChargeLinesNow_Together(t *testing.T) {
 		t.Errorf("no lines: err = %v, want permanent", err)
 	}
 }
+
+// A catch-up line carries the fee's name and description, the amount after
+// the fee's discount, and its amount before it in its metadata; it's found
+// again by its UID. A subscription's fee lines are found on any invoice.
+func TestCatchUpLines(t *testing.T) {
+	c, s := newChargeTestClient(t)
+	ctx := context.Background()
+	from := time.Date(2026, time.December, 3, 0, 0, 0, 0, time.UTC)
+	started := time.Date(2026, time.December, 3, 18, 20, 31, 0, time.UTC)
+	description := "ServicePricing metal-fee"
+
+	ref, err := c.CreateCatchUpLine(ctx, "cust", CatchUpLine{
+		UID: "be-uid/metal-fee", Pricing: "metal-fee", Currency: "USD", Name: "Metal", Description: &description,
+		AmountBeforeDiscount: "200.00", DiscountPercent: 10, From: from, To: started, InvoiceAt: started,
+	})
+	if err != nil || ref.LineID == "" {
+		t.Fatalf("CreateCatchUpLine = %+v, %v", ref, err)
+	}
+	line := s.created[0].Lines[0]
+	flat, err := line.RateCard.Price.AsFlatPriceWithPaymentTerm()
+	if err != nil || flat.Amount != "180.00" {
+		t.Errorf("price = %+v, %v; want the amount after the discount", flat, err)
+	}
+	md := *line.Metadata
+	if line.Name != "Metal" || line.Description == nil || *line.Description != description || !line.InvoiceAt.Equal(started) ||
+		md[CatchUpMetadataKey] != "metal-fee" || md[CatchUpAmountMetadataKey] != "200.00" || md[ChargeDiscountMetadataKey] != "10" {
+		t.Errorf("sent %+v, metadata %v", line, md)
+	}
+	if found, err := c.FindCatchUpLine(ctx, "cust", "be-uid/metal-fee"); err != nil || found == nil || found.LineID != ref.LineID {
+		t.Errorf("FindCatchUpLine = %+v, %v", found, err)
+	}
+	if found, err := c.FindCatchUpLine(ctx, "cust", "be-uid/other-fee"); err != nil || found != nil {
+		t.Errorf("FindCatchUpLine for another fee = %+v, %v", found, err)
+	}
+
+	var price om.RateCardUsageBasedPrice
+	if err := price.FromFlatPriceWithPaymentTerm(om.FlatPriceWithPaymentTerm{Type: om.FlatPriceWithPaymentTermTypeFlat, Amount: "2723.81"}); err != nil {
+		t.Fatal(err)
+	}
+	// OpenMeter returns the subscription's id as the item's.
+	feeLine := func(id, sub string) om.InvoiceLine {
+		return om.InvoiceLine{Id: id, Price: &price, Period: om.Period{From: from, To: started},
+			Subscription: &om.InvoiceLineSubscriptionReference{Item: om.IDResource{Id: sub}, Subscription: om.IDResource{Id: "item-of-" + sub}}}
+	}
+	s.add(om.Invoice{Id: "inv-1", Status: om.InvoiceStatusIssued, Lines: &[]om.InvoiceLine{feeLine("fee-1", "sub-2"), feeLine("fee-0", "sub-1")}})
+	lines, err := c.SubscriptionFeeLines(ctx, "cust", "sub-2")
+	if err != nil || len(lines) != 1 || lines[0].Line.Id != "fee-1" || lines[0].Pending() {
+		t.Fatalf("SubscriptionFeeLines = %+v, %v; want sub-2's line, already invoiced", lines, err)
+	}
+	if amount, err := FlatFeeLineAmount(lines[0].Line); err != nil || amount != "2723.81" {
+		t.Errorf("FlatFeeLineAmount = %s, %v", amount, err)
+	}
+	other, err := c.OtherFeeLines(ctx, "cust", "sub-2", from, started)
+	if err != nil || len(other) != 1 || other[0].Id != "fee-0" {
+		t.Errorf("OtherFeeLines = %+v, %v; want sub-1's line alone", other, err)
+	}
+}

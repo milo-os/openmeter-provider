@@ -158,3 +158,45 @@ func TestInvoiceRequest_RefusesAContractDraftItCantPreview(t *testing.T) {
 		})
 	}
 }
+
+// A draft that started before it's published is charged from its start, to
+// the first billing date after it's published: on a day of its own, that
+// takes in October's last days and all of November.
+func TestInvoiceRequest_PreviewsABackdatedContractDraft(t *testing.T) {
+	startsAt := time.Date(2026, time.October, 20, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name       string
+		billingDay billingv1alpha1.ContractBillingDay
+		day        int32
+		end        time.Time
+		rack       string
+	}{
+		// 12 of October's 31 days, then November: 554.84, 10% off.
+		{"billed on the 1st", billingv1alpha1.ContractBillingDayDayOfMonth, 1,
+			time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC), "499.36"},
+		// Its own day, the 20th: one whole month, to 20 November.
+		{"billed on its start day", "", 0,
+			time.Date(2026, time.November, 20, 0, 0, 0, 0, time.UTC), "360.00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ir := draftPreviewRequest(tc.billingDay)
+			ir.Spec.ContractDraft.StartsAt = metav1.NewTime(startsAt)
+			ir.Spec.ContractDraft.BillingDayOfMonth = tc.day
+			r := newInvoiceRequestReconciler(t, &fakeInvoicingClient{}, append(draftObjects(), ir)...)
+
+			got, err := reconcileInvoiceRequest(r)
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			c := assertCompleted(t, got, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
+			if !strings.Contains(c.Message, "charged from 2026-10-20 and sent shortly after it's published") {
+				t.Errorf("message = %q", c.Message)
+			}
+			rack := got.Status.Lines[1]
+			if rack.Amount != tc.rack || rack.Period == nil || !rack.Period.Start.Time.Equal(startsAt) ||
+				!rack.Period.End.Time.Equal(tc.end.Add(-time.Second)) {
+				t.Errorf("rack = %+v, want %s from %s to %s", rack, tc.rack, startsAt, tc.end)
+			}
+		})
+	}
+}

@@ -176,11 +176,8 @@ func (r *InvoiceRequestReconciler) previewFirstInvoice(
 	}
 	starts := startsAt.Format(time.DateOnly)
 
-	invoiceDay := 0
-	if contractBillsOnInvoiceDay(be.Spec.Contract) {
-		invoiceDay = subscriptionBillingAnchor(account).Day()
-	}
-	charges, total, err := firstInvoiceCharges(&offer, startsAt, invoiceDay)
+	invoiceDay := contractSetBillingDay(be.Spec.Contract, subscriptionBillingAnchor(account).Day())
+	charges, total, err := firstInvoiceCharges(&offer, startsAt, startsAt, invoiceDay)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, ir, billingv1alpha1.InvoiceRequestReasonFailed, err.Error())
 	}
@@ -414,11 +411,16 @@ type firstCharge struct {
 // first invoiced for, with their total: each OneTime pricing, and the
 // first period of each Recurring one billed in advance (one billed in
 // arrears is invoiced when its period ends), each times its quantity and after
-// the Offer's discounts. A contract billed on the invoice day (invoiceDay
-// above 0) has a first period that ends on each fee's first billing date,
-// prorated as OpenMeter prorates it. Names match the Offer's plan (see
-// addFlatFee). Usage isn't included.
-func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoiceDay int) ([]firstCharge, string, error) {
+// the Offer's discounts. A contract billed on a set day (invoiceDay above 0,
+// see contractSetBillingDay) has a first period that ends on each fee's
+// first billing date, prorated as OpenMeter prorates it. Names match the
+// Offer's plan (see addFlatFee). Usage isn't included.
+//
+// movedAt is when the account moves onto the contract: its start, or, for
+// one set after it starts, when it's set. Its first period then runs to the
+// first billing date after movedAt, charged from startsAt (see
+// contract_catchup.go), which can take in a period already over.
+func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt, movedAt time.Time, invoiceDay int) ([]firstCharge, string, error) {
 	var charges []firstCharge
 	var amounts []string
 	for _, sp := range offer.Spec.ServicePricings {
@@ -427,19 +429,14 @@ func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoi
 			continue
 		}
 		var period *billingv1alpha1.InvoicePeriod
-		var part, whole time.Duration
+		var anchor time.Time
+		months := 0
 		end := startsAt
 		switch sp.Spec.ChargeType {
 		case billingv1alpha1.ChargeTypeOneTime:
 		case billingv1alpha1.ChargeTypeRecurring:
-			months := intervalMonths(sp.Spec.Interval)
-			end = startsAt.AddDate(0, months, 0)
-			if invoiceDay > 0 {
-				if next := nextBillingDate(startsAt, invoiceDay, sp.Spec.Interval); next.After(startsAt) {
-					end = next
-				}
-			}
-			part, whole = end.Sub(startsAt), end.Sub(end.AddDate(0, -months, 0))
+			months = intervalMonths(sp.Spec.Interval)
+			anchor, end = firstPeriodEnd(sp.Spec.Interval, startsAt, latestTime(startsAt, movedAt), invoiceDay)
 			period = &billingv1alpha1.InvoicePeriod{
 				Start: metav1.NewTime(startsAt),
 				End:   metav1.NewTime(end.Add(-time.Second)),
@@ -475,13 +472,20 @@ func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoi
 				period = &billingv1alpha1.InvoicePeriod{Start: supply.Start, End: supply.End}
 			}
 		}
-		if part < whole {
-			if charged, err = openmeter.ProrateAmount(charged, part, whole); err != nil {
+		if months > 0 {
+			first, err := openmeter.FirstPeriodCharge(charged, anchor, months, startsAt, end)
+			if err != nil {
 				return nil, "", fmt.Errorf("service pricing %q: %w", sp.Name, err)
 			}
-			// A prorated period is one of its whole, so its unit price is the
-			// prorated amount: quantity × unit price must come to it.
-			c.quantity, c.unitAmount = "1", charged
+			if same, err := openmeter.SubtractAmounts(first, charged); err != nil {
+				return nil, "", fmt.Errorf("service pricing %q: %w", sp.Name, err)
+			} else if zero, _ := openmeter.IsZeroDecimal(same); !zero {
+				// A first period that isn't one whole period is charged as
+				// one price, so its unit price is the amount: quantity ×
+				// unit price must come to it.
+				charged = first
+				c.quantity, c.unitAmount = "1", charged
+			}
 		}
 		c.amountBeforeDiscount = charged
 		amount, err := openmeter.DiscountedAmount(charged, percentage)
@@ -497,6 +501,36 @@ func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt time.Time, invoi
 		return nil, "", fmt.Errorf("total: %w", err)
 	}
 	return charges, total, nil
+}
+
+// firstPeriodEnd is when the first period of a contract fee charged every
+// interval ends, for a contract starting at startsAt that the account moves
+// onto at movedAt: the first of its billing dates after movedAt, or after
+// startsAt when that's later. anchor is the date its billing dates are
+// counted from: startsAt, or, for a contract billed on a set day
+// (invoiceDay above 0), that day in January 2025, so quarterly and annual
+// fees bill in January, April, July and October, and January.
+func firstPeriodEnd(interval billingv1alpha1.ChargeInterval, startsAt, movedAt time.Time, invoiceDay int) (anchor, end time.Time) {
+	if invoiceDay > 0 {
+		end = nextBillingDate(movedAt, invoiceDay, interval)
+		if !end.After(movedAt) {
+			end = nextBillingDate(movedAt.Add(time.Second), invoiceDay, interval)
+		}
+		return billingAnchorOn(invoiceDay), end
+	}
+	for periods := int32(1); ; periods++ {
+		if end = feeEndsAt(startsAt, interval, periods); end.After(movedAt) {
+			return startsAt, end
+		}
+	}
+}
+
+// latestTime is the later of a and b.
+func latestTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // requestLines maps OpenMeter invoice lines to an InvoiceRequest's, with

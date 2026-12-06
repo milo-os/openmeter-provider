@@ -514,7 +514,9 @@ func (r *BillingAccountReconciler) syncedRequeue(ctx context.Context, account *b
 		if err != nil {
 			continue
 		}
-		if since := now.Sub(changedAt); since >= 0 && since < subscriptionChangeRecheckWindow {
+		// A subscription starting shortly (a contract's late start) is
+		// rechecked until the window after its start ends.
+		if since := now.Sub(changedAt); since < subscriptionChangeRecheckWindow {
 			return subscriptionChangeRecheckAfter
 		}
 	}

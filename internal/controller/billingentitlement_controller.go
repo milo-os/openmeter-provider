@@ -90,15 +90,34 @@ const (
 	EventReasonFeeEndedBeforeAmendment = "FeeEndedBeforeAmendment"
 )
 
-// EventReasonContractStartedLate: an account was moved onto its contract
-// after the contract's start, so OpenMeter prorates the first billing
-// period's fees billed in advance. A contract billed on the invoice day
-// prorates its first period anyway, so it's only late beyond
-// openmeter.ContractStartTolerance.
-const EventReasonContractStartedLate = "ContractStartedLate"
+// ContractCatchUpAnnotation records on a BillingEntitlement that its
+// account moved onto its contract after the contract started, with the
+// OpenMeter subscription it moved onto as the value: the contract's
+// recurring fees are still to be charged for the days before that
+// subscription started (see contract_catchup.go). The value gains
+// ";invoiced" once the contract's first charges are invoiced, while fees
+// billed in arrears wait to be caught up. Removed once every fee is.
+const ContractCatchUpAnnotation = "openmeter.miloapis.com/contractCatchUp"
+
+// Event reasons for a contract the account moved onto after it started.
+const (
+	// EventReasonContractCatchUpCharged: the days between the contract's
+	// start and its subscription's were added to each recurring fee's
+	// first period.
+	EventReasonContractCatchUpCharged = "ContractCatchUpCharged"
+	// EventReasonContractCatchUpSeparate: a fee's first period was
+	// invoiced before its catch-up could join it, so the catch-up is
+	// invoiced on its own.
+	EventReasonContractCatchUpSeparate = "ContractCatchUpSeparate"
+	// EventReasonContractCatchUpSkipped: the account's previous plan
+	// already charged fixed fees for the days before the contract's
+	// subscription, so they aren't charged again.
+	EventReasonContractCatchUpSkipped = "ContractCatchUpSkipped"
+)
 
 // SubscriptionChangedAnnotation records on a BillingEntitlement when this
-// provider last created or changed its OpenMeter subscription (RFC 3339).
+// provider last created or changed its OpenMeter subscription (RFC 3339),
+// or when the subscription starts, if that's later.
 // OpenMeter invoices one-time fees and other charges billed in advance as
 // soon as a subscription starts, so the BillingAccountReconciler checks for
 // new invoices more often for a while afterwards (see
@@ -269,9 +288,12 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 			return r.syncWaiting(ctx, &be, conditionReasonContractNotStarted,
 				fmt.Errorf("the contract starts at %s, when the account is subscribed to its Offer", startsAt.Format(time.RFC3339)), wait)
 		}
-		// A contract bills on its own day, unless it bills on the account's
-		// invoice day, with a prorated first period.
-		if !contractBillsOnInvoiceDay(contract) {
+		// A contract bills on the day it starts, unless it bills on a set
+		// day, the account's invoice day or its own, with a prorated first
+		// period.
+		if day := contractSetBillingDay(contract, anchor.Day()); day > 0 {
+			anchor = billingAnchorOn(day)
+		} else {
 			anchor = startsAt
 		}
 		// Moving onto the contract changes plan at once and bills on the
@@ -282,6 +304,12 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		desired.ChangeAtPeriodEnd = contractStarted
 		if !contractStarted {
 			desired.StartsAt = &startsAt
+			// A contract that started earlier is charged from its start: its
+			// subscription starts a little later, leaving time to add the
+			// days before as catch-up lines its first invoice carries.
+			if now.Sub(startsAt) > openmeter.ContractStartTolerance {
+				desired.LateStartLead = contractLateStartLead
+			}
 		}
 		if due, err := time.Parse(time.RFC3339, be.Annotations[OfferChangeAtAnnotation]); err == nil {
 			desired.ChangeDue = &due
@@ -316,29 +344,22 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		return ctrl.Result{}, err
 	}
 	if be.Spec.Contract != nil && !stopped {
+		// Recorded before the contract counts as started, so a failure is
+		// retried: once started, the account is never moved onto it again.
+		if !contractStarted && state.ChangeAt == nil {
+			if err := r.recordContractCatchUp(ctx, &be, &offer, state.Current, now); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if err := r.recordContractState(ctx, &be, state.ChangeAt); err != nil {
 			return ctrl.Result{}, err
-		}
-		startsAt := be.Spec.Contract.StartsAt.UTC()
-		late := state.Current.ActiveFrom.Sub(startsAt)
-		onInvoiceDay := contractBillsOnInvoiceDay(be.Spec.Contract)
-		switch {
-		case contractStarted || !state.Changed || late <= 0:
-		case onInvoiceDay && late > openmeter.ContractStartTolerance:
-			r.event(&be, "Warning", EventReasonContractStartedLate, fmt.Sprintf(
-				"the account moved onto the contract at %s, %s after it started at %s, so its first invoice charges the fees billed in advance from then",
-				state.Current.ActiveFrom.UTC().Format(time.RFC3339), late.Round(time.Second), startsAt.Format(time.RFC3339)))
-		case !onInvoiceDay:
-			r.event(&be, "Warning", EventReasonContractStartedLate, fmt.Sprintf(
-				"the account moved onto the contract at %s, %s after it started at %s, so its first invoice prorates the fees billed in advance",
-				state.Current.ActiveFrom.UTC().Format(time.RFC3339), late.Round(time.Second), startsAt.Format(time.RFC3339)))
 		}
 	}
 	if state.Changed {
 		// Best effort: the next pass sees no change to record, so a failure
 		// here only means the account's invoices arrive at its next periodic
 		// sync instead.
-		if err := r.recordSubscriptionChange(ctx, &be, now); err != nil {
+		if err := r.recordSubscriptionChange(ctx, &be, latestTime(now, state.Current.ActiveFrom)); err != nil {
 			logger.Error(err, "could not record the subscription change")
 		}
 	}
@@ -362,6 +383,11 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	case state.Pending != nil:
 		reason = conditionReasonMigrationScheduled
 	}
+	// A subscription that starts shortly (a contract's late start) is
+	// looked at again once it has, so the condition says it's active.
+	if state.Current.ActiveFrom.After(now) {
+		requeueAfter = min(requeueAfter, untilJustAfter(state.Current.ActiveFrom, now))
+	}
 	// Fees that run for a set number of periods are removed once their last
 	// period ends, by the terms of the Offer the subscription is on: while
 	// an amendment waits, which can be until the contract's anniversary,
@@ -369,15 +395,15 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	startsAt, invoiceDay := state.Current.ActiveFrom, 0
 	if be.Spec.Contract != nil && !stopped {
 		startsAt = be.Spec.Contract.StartsAt.Time
-		if contractBillsOnInvoiceDay(be.Spec.Contract) {
-			invoiceDay = anchor.Day()
-		}
+		invoiceDay = contractSetBillingDay(be.Spec.Contract, subscriptionBillingAnchor(&account).Day())
 	}
 	subscribed, err := r.subscribedOffer(ctx, &offer, state.Current)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if ends, names := feeEnds(subscribed, startsAt, invoiceDay); len(ends) > 0 {
+	// A subscription that hasn't started yet (a contract's late start) has
+	// its fees ended once it has, on the pass just after its start.
+	if ends, names := feeEnds(subscribed, startsAt, invoiceDay); len(ends) > 0 && !state.Current.ActiveFrom.After(now) {
 		ended, err := r.OpenMeterClient.EndFees(ctx, state.Current.Id, ends, now)
 		if err != nil {
 			return r.openMeterFailed(ctx, &be, fmt.Errorf("end fees after their periods: %w", err))
@@ -404,6 +430,16 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		}
 		if ended.NextCheck != nil {
 			requeueAfter = min(requeueAfter, ended.NextCheck.Sub(now)+changeAtPeriodEndDelay)
+		}
+	}
+
+	if record := be.Annotations[ContractCatchUpAnnotation]; record != "" && be.Spec.Contract != nil && !stopped {
+		wait, err := r.chargeContractCatchUp(ctx, &be, &account, subscribed, record, now)
+		if err != nil {
+			return r.openMeterFailed(ctx, &be, fmt.Errorf("charge the days before the contract's subscription started: %w", err))
+		}
+		if wait > 0 {
+			requeueAfter = min(requeueAfter, wait)
 		}
 	}
 
@@ -818,11 +854,28 @@ func paymentNotReadyError(account *billingv1alpha1.BillingAccount) error {
 	return fmt.Errorf("BillingAccount %q is subscribed once it has a default payment method or payment terms; %s", account.Name, why)
 }
 
-// contractBillsOnInvoiceDay reports whether a contract bills on the
-// account's invoice day, with a prorated first period, rather than on the
-// day it starts.
-func contractBillsOnInvoiceDay(contract *billingv1alpha1.BillingContract) bool {
-	return contract != nil && contract.BillingDay == billingv1alpha1.ContractBillingDayInvoiceDay
+// contractSetBillingDay is the day of the month a contract bills on when
+// that's a set day rather than the day it starts, with a prorated first
+// period: the account's invoiceDay for a contract billed on the invoice
+// day, or its own billingDayOfMonth. It's 0 for a contract billed on the day
+// it starts. Billing's validation.ContractSetBillingDay is the same.
+func contractSetBillingDay(contract *billingv1alpha1.BillingContract, invoiceDay int) int {
+	if contract == nil {
+		return 0
+	}
+	switch contract.BillingDay {
+	case billingv1alpha1.ContractBillingDayInvoiceDay:
+		return invoiceDay
+	case billingv1alpha1.ContractBillingDayDayOfMonth:
+		return int(contract.BillingDayOfMonth)
+	}
+	return 0
+}
+
+// billingAnchorOn is the billing anchor for subscriptions that bill on day
+// of the month: that day in January 2025 (see subscriptionBillingAnchor).
+func billingAnchorOn(day int) time.Time {
+	return time.Date(2025, time.January, day, 0, 0, 0, 0, time.UTC)
 }
 
 // subscriptionBillingAnchor is the date the account's subscriptions bill
@@ -836,7 +889,7 @@ func subscriptionBillingAnchor(account *billingv1alpha1.BillingAccount) time.Tim
 	if terms := account.Spec.PaymentTerms; terms != nil && terms.InvoiceDayOfMonth > 0 {
 		day = terms.InvoiceDayOfMonth
 	}
-	return time.Date(2025, time.January, int(day), 0, 0, 0, 0, time.UTC)
+	return billingAnchorOn(int(day))
 }
 
 func (r *BillingEntitlementReconciler) now() time.Time {

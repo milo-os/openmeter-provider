@@ -80,7 +80,8 @@ const (
 // stopsAt once it's month to month, otherwise the end of its term, counted
 // as a monthly fee's periods are (billing's validation.ContractStopDate).
 // It's the zero time when the contract isn't set to stop. invoiceDay is the
-// account's, which a contract billed on the invoice day counts from.
+// account's; a contract billed on a set day counts from its first billing
+// date (see contractSetBillingDay).
 func contractStopDate(contract *billingv1alpha1.BillingContract, invoiceDay int) time.Time {
 	if contract == nil || contract.Term == nil || contract.Term.AtEnd != billingv1alpha1.ContractTermAtEndStop ||
 		contract.Term.OfferAfterRef == nil || contract.Term.Months <= 0 {
@@ -90,8 +91,8 @@ func contractStopDate(contract *billingv1alpha1.BillingContract, invoiceDay int)
 		return contract.Term.StopsAt.UTC()
 	}
 	from := contract.StartsAt.UTC()
-	if contractBillsOnInvoiceDay(contract) {
-		from = nextBillingDate(from, invoiceDay, billingv1alpha1.ChargeIntervalMonthly)
+	if day := contractSetBillingDay(contract, invoiceDay); day > 0 {
+		from = nextBillingDate(from, day, billingv1alpha1.ChargeIntervalMonthly)
 	}
 	return feeEndsAt(from, billingv1alpha1.ChargeIntervalMonthly, contract.Term.Months)
 }
