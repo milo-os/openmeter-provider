@@ -28,6 +28,11 @@ rules:
   - apiGroups: ["billing.miloapis.com"]
     resources: ["invoices"]
     verbs: ["get", "list", "watch"]
+  # The ledger also counts the balance Stripe holds for the customer, which
+  # stripe-provider reports on the account's StripeCustomer.
+  - apiGroups: ["stripe.billing.miloapis.com"]
+    resources: ["stripecustomers"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["resourcemanager.miloapis.com"]
     resources: ["projects"]
     verbs: ["get", "list", "watch"]

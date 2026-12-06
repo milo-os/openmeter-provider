@@ -10,6 +10,7 @@ import (
 	"time"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -201,7 +202,7 @@ func (h *detailHarness) wantEvents(want ...string) {
 // ledgerOf is billing's ledger for the one invoice, as the usage API server
 // returns it: its entries as "Type amount".
 func ledgerOf(obj billingv1alpha1.Invoice) (usagev1alpha1.BillingAccountLedgerStatus, []string) {
-	status := ledger.Build([]billingv1alpha1.Invoice{obj}, detailIssuedAt.AddDate(0, 2, 0))
+	status := ledger.Build(ledger.Account{Invoices: []billingv1alpha1.Invoice{obj}}, detailIssuedAt.AddDate(0, 2, 0))
 	var entries []string
 	for _, e := range status.Entries {
 		entries = append(entries, string(e.Type)+" "+e.Amount)
@@ -396,6 +397,8 @@ func TestInvoiceDetail_TermsInvoicePaidInTwoPartsByBankTransfer(t *testing.T) {
 		return stripev1alpha1.StripeInvoicePayment{
 			ID: id, Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: amount, Time: metav1.NewTime(at),
 			Method: &stripev1alpha1.StripeInvoicePaymentMethod{Type: stripev1alpha1.StripeInvoicePaymentMethodBankTransfer},
+			// What the customer put on the transfer.
+			Reference: "ACME " + id,
 		}
 	}
 	first, second := detailIssuedAt.AddDate(0, 0, 10), detailIssuedAt.AddDate(0, 0, 20)
@@ -435,10 +438,17 @@ func TestInvoiceDetail_TermsInvoicePaidInTwoPartsByBankTransfer(t *testing.T) {
 			p.Method.Type != billingv1alpha1.InvoicePaymentMethodBankTransfer || p.Method.PaymentMethodRef != nil {
 			t.Errorf("payment %d = %+v (method %+v)", i, p, p.Method)
 		}
+		// The reference finance matches to the bank statement.
+		if p.Reference != "ACME "+want.id {
+			t.Errorf("payment %d's reference = %q", i, p.Reference)
+		}
 	}
 	status, entries = ledgerOf(h.invoice())
 	if want := []string{"Invoice 483.88", "Payment -200.00", "Payment -283.88"}; !slices.Equal(entries, want) || status.Balance != "0.00" || status.Totals.Paid != "483.88" {
 		t.Errorf("ledger = %v, balance %s, paid %s", entries, status.Balance, status.Totals.Paid)
+	}
+	if pay := status.Entries[2].Payment; pay == nil || pay.Reference != "ACME inpay_2" || pay.MethodType != "BankTransfer" {
+		t.Errorf("ledger payment = %+v, want the transfer's reference", pay)
 	}
 	if h.stripe.attemptCalls != 0 {
 		t.Errorf("read the payment attempt from Stripe %d times, want none", h.stripe.attemptCalls)
@@ -669,6 +679,168 @@ func TestInvoiceDetail_UncollectibleInvoice(t *testing.T) {
 	})
 	if s := h.invoice().Status; s.VoidedAt != nil || s.VoidReason != "" {
 		t.Errorf("paid invoice has voidedAt %v, voidReason %q", s.VoidedAt, s.VoidReason)
+	}
+}
+
+// A paid invoice that's then credited, refunded and charged back. Each is
+// copied from the StripeInvoice, and the ledger billing works out from the
+// Invoice follows the money.
+func TestInvoiceDetail_CreditNoteRefundAndDispute(t *testing.T) {
+	h := newDetailHarness(t, accountCard()...)
+	paidAt := detailIssuedAt.Add(4 * time.Second)
+	paid := func(s *stripev1alpha1.StripeInvoiceStatus) {
+		s.State, s.AmountPaid, s.AmountRemaining = stripev1alpha1.StripeInvoiceStatePaid, "483.88", "0.00"
+		s.Payments = []stripev1alpha1.StripeInvoicePayment{cardPayment(stripev1alpha1.StripeInvoicePaymentStatusSucceeded, paidAt)}
+	}
+	h.step(om.InvoiceStatusPaid, paidInStripe(), paid)
+	if s := h.invoice().Status; len(s.CreditNotes)+len(s.Refunds)+len(s.Disputes) != 0 {
+		t.Errorf("a paid invoice has credit notes, refunds or disputes: %+v", s)
+	}
+
+	// Staff credit two days of downtime and Stripe refunds the card; then
+	// they refund a duplicate charge without a credit note.
+	creditedAt, refundedAt := metav1.NewTime(detailIssuedAt.AddDate(0, 0, 5)), metav1.NewTime(detailIssuedAt.AddDate(0, 0, 9))
+	h.step(om.InvoiceStatusPaid, paidInStripe(), func(s *stripev1alpha1.StripeInvoiceStatus) {
+		paid(s)
+		s.CreditNotes = []stripev1alpha1.StripeInvoiceCreditNote{{
+			ID: "cn_1", Number: "ACME-1-CN-01", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued, Amount: "32.48",
+			IssuedAt: creditedAt, Reason: stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory, Memo: "Two days of downtime",
+		}}
+		s.Refunds = []stripev1alpha1.StripeInvoiceRefund{
+			{ID: "re_1", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: "32.48", Time: creditedAt,
+				PaymentID: "inpay_1", CreditNoteID: "cn_1", Reason: stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory},
+			{ID: "re_2", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: "10.00", Time: refundedAt,
+				PaymentID: "inpay_1", Reason: stripev1alpha1.StripeInvoiceCreditReasonDuplicate},
+		}
+	})
+	s := h.invoice().Status
+	// Semantic: times come back from the API server in another location.
+	if !equality.Semantic.DeepEqual(s.CreditNotes, []billingv1alpha1.InvoiceCreditNote{{
+		ID: "cn_1", Number: "ACME-1-CN-01", Status: billingv1alpha1.InvoiceCreditNoteStatusIssued, Amount: "32.48",
+		IssuedAt: creditedAt, Reason: billingv1alpha1.InvoiceCreditReasonProductUnsatisfactory, Memo: "Two days of downtime",
+	}}) {
+		t.Errorf("credit notes = %+v", s.CreditNotes)
+	}
+	if want := []billingv1alpha1.InvoiceRefund{
+		{ID: "re_1", Status: billingv1alpha1.InvoiceRefundStatusSucceeded, Amount: "32.48", Time: creditedAt,
+			PaymentID: "inpay_1", CreditNoteID: "cn_1", Reason: billingv1alpha1.InvoiceCreditReasonProductUnsatisfactory},
+		{ID: "re_2", Status: billingv1alpha1.InvoiceRefundStatusSucceeded, Amount: "10.00", Time: refundedAt,
+			PaymentID: "inpay_1", Reason: billingv1alpha1.InvoiceCreditReasonDuplicate},
+	}; !equality.Semantic.DeepEqual(s.Refunds, want) {
+		t.Errorf("refunds = %+v", s.Refunds)
+	}
+	// Stripe still has the invoice paid in full, and so does the Invoice.
+	if s.Phase != billingv1alpha1.InvoicePhasePaid || s.AmountPaid != "483.88" {
+		t.Errorf("phase %s, paid %s", s.Phase, s.AmountPaid)
+	}
+	status, entries := ledgerOf(h.invoice())
+	if want := []string{
+		"Invoice 483.88", "Payment -483.88",
+		"CreditNote -32.48", "Refund 32.48",
+		"Refund 10.00", "RefundCredit -10.00",
+	}; !slices.Equal(entries, want) || status.Balance != "0.00" || status.BalanceMismatch != "" {
+		t.Errorf("ledger = %v, balance %s, mismatch %q; want %v", entries, status.Balance, status.BalanceMismatch, want)
+	}
+
+	// The card holder's bank opens a chargeback for the rest, and it's lost.
+	openedAt, closedAt := metav1.NewTime(detailIssuedAt.AddDate(0, 1, 0)), metav1.NewTime(detailIssuedAt.AddDate(0, 2, 0))
+	dispute := stripev1alpha1.StripeInvoiceDispute{
+		ID: "dp_1", Status: stripev1alpha1.StripeInvoiceDisputeStatusOpen, Amount: "441.40", OpenedAt: openedAt,
+		PaymentID: "inpay_1", Reason: "product_not_received",
+	}
+	h.step(om.InvoiceStatusPaid, paidInStripe(), func(s *stripev1alpha1.StripeInvoiceStatus) {
+		s.Disputes = []stripev1alpha1.StripeInvoiceDispute{dispute}
+	})
+	if d := h.invoice().Status.Disputes; !equality.Semantic.DeepEqual(d, []billingv1alpha1.InvoiceDispute{{
+		ID: "dp_1", Status: billingv1alpha1.InvoiceDisputeStatusOpen, Amount: "441.40", OpenedAt: openedAt,
+		PaymentID: "inpay_1", Reason: "product_not_received",
+	}}) {
+		t.Errorf("disputes = %+v", d)
+	}
+	// Open: the money is back on what's owed, and counted as owed.
+	if status, _ := ledgerOf(h.invoice()); status.Balance != "441.40" || status.BalanceMismatch != "" {
+		t.Errorf("ledger with an open chargeback: balance %s, mismatch %q", status.Balance, status.BalanceMismatch)
+	}
+
+	h.step(om.InvoiceStatusPaid, paidInStripe(), func(s *stripev1alpha1.StripeInvoiceStatus) {
+		dispute.Status, dispute.ClosedAt = stripev1alpha1.StripeInvoiceDisputeStatusLost, &closedAt
+		s.Disputes = []stripev1alpha1.StripeInvoiceDispute{dispute}
+	})
+	if d := h.invoice().Status.Disputes; len(d) != 1 || d[0].Status != billingv1alpha1.InvoiceDisputeStatusLost ||
+		d[0].ClosedAt == nil || !d[0].ClosedAt.Equal(&closedAt) {
+		t.Errorf("disputes = %+v, want it lost", d)
+	}
+	status, entries = ledgerOf(h.invoice())
+	if got := entries[len(entries)-2:]; !slices.Equal(got, []string{"Dispute 441.40", "DisputeLost -441.40"}) || status.Balance != "0.00" {
+		t.Errorf("ledger ends %v with balance %s", got, status.Balance)
+	}
+	// None of this is an event of its own, and nothing is replayed.
+	h.wantEvents(billingv1alpha1.EventReasonInvoiceIssued, billingv1alpha1.EventReasonInvoicePaymentSucceeded)
+}
+
+// What billing's schema would refuse is left out or left off, so one bad
+// entry can't stop the invoice's status being written.
+func TestInvoiceCreditNotesRefundsAndDisputes(t *testing.T) {
+	at := metav1.NewTime(detailIssuedAt)
+	voided := metav1.NewTime(detailIssuedAt.AddDate(0, 0, 1))
+
+	notes := invoiceCreditNotes([]stripev1alpha1.StripeInvoiceCreditNote{
+		{ID: "cn_void", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusVoid, Amount: "5.00", IssuedAt: at, VoidedAt: &voided,
+			Reason: "a_reason_billing_lacks", Number: strings.Repeat("9", 65), Memo: strings.Repeat("m", 600)},
+		{ID: "cn_plain", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued, Amount: "1.00", IssuedAt: at},
+		{ID: "cn_draft", Status: "Draft", Amount: "1.00", IssuedAt: at},
+		{ID: "cn_negative", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued, Amount: "-1.00", IssuedAt: at},
+		{ID: "cn_undated", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued, Amount: "1.00"},
+		{Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued, Amount: "1.00", IssuedAt: at},
+	})
+	if len(notes) != 2 {
+		t.Fatalf("credit notes = %+v, want the voided and the plain one", notes)
+	}
+	if n := notes[0]; n.Status != billingv1alpha1.InvoiceCreditNoteStatusVoid || n.VoidedAt == nil || !n.VoidedAt.Equal(&voided) ||
+		n.Reason != billingv1alpha1.InvoiceCreditReasonOther || n.Number != "" || len(n.Memo) != 500 {
+		t.Errorf("voided credit note = %+v", n)
+	}
+	if n := notes[1]; n.Reason != "" || n.VoidedAt != nil {
+		t.Errorf("plain credit note = %+v, want no reason and no void", n)
+	}
+
+	refunds := invoiceRefunds([]stripev1alpha1.StripeInvoiceRefund{
+		// A credit note settled outside Stripe, as stripe-provider lists it.
+		{ID: "cn_1-out-of-band", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: "7.00", Time: at, CreditNoteID: "cn_1"},
+		{ID: "re_pending", Status: stripev1alpha1.StripeInvoiceRefundStatusPending, Amount: "3.00", Time: at, PaymentID: "inpay_1"},
+		{ID: "re_failed", Status: stripev1alpha1.StripeInvoiceRefundStatusFailed, Amount: "3.00", Time: at},
+		{ID: "re_canceled", Status: stripev1alpha1.StripeInvoiceRefundStatusCanceled, Amount: "3.00", Time: at},
+		{ID: "re_odd", Status: "RequiresAction", Amount: "3.00", Time: at},
+		{ID: "re_bad", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: "three", Time: at},
+	})
+	if len(refunds) != 4 || refunds[0].CreditNoteID != "cn_1" || refunds[0].PaymentID != "" ||
+		refunds[1].Status != billingv1alpha1.InvoiceRefundStatusPending || refunds[2].Status != billingv1alpha1.InvoiceRefundStatusFailed ||
+		refunds[3].Status != billingv1alpha1.InvoiceRefundStatusCanceled {
+		t.Errorf("refunds = %+v", refunds)
+	}
+
+	var many []stripev1alpha1.StripeInvoiceDispute
+	for _, status := range []stripev1alpha1.StripeInvoiceDisputeStatus{
+		stripev1alpha1.StripeInvoiceDisputeStatusInquiry, stripev1alpha1.StripeInvoiceDisputeStatusOpen,
+		stripev1alpha1.StripeInvoiceDisputeStatusWon, stripev1alpha1.StripeInvoiceDisputeStatusLost, "Prevented",
+	} {
+		many = append(many, stripev1alpha1.StripeInvoiceDispute{
+			ID: "dp_" + string(status), Status: status, Amount: "9.00", OpenedAt: at, Reason: strings.Repeat("r", 80),
+		})
+	}
+	disputes := invoiceDisputes(many)
+	if len(disputes) != 4 || disputes[0].Status != billingv1alpha1.InvoiceDisputeStatusInquiry ||
+		disputes[3].Status != billingv1alpha1.InvoiceDisputeStatusLost || len(disputes[0].Reason) != 64 || disputes[0].ClosedAt != nil {
+		t.Errorf("disputes = %+v", disputes)
+	}
+
+	// Each list keeps its newest when stripe-provider has more than the
+	// Invoice takes.
+	for range 25 {
+		many = append(many, stripev1alpha1.StripeInvoiceDispute{ID: "dp_more", Status: stripev1alpha1.StripeInvoiceDisputeStatusOpen, Amount: "1.00", OpenedAt: at})
+	}
+	if got := invoiceDisputes(many); len(got) != maxInvoiceDisputes || got[0].ID != "dp_more" {
+		t.Errorf("kept %d disputes starting with %s, want the newest %d", len(got), got[0].ID, maxInvoiceDisputes)
 	}
 }
 
@@ -922,8 +1094,9 @@ func TestInvoiceDetail_InvoiceWithoutAStripeInvoice(t *testing.T) {
 	if s.Subtotal != "480" || s.Discount != "33" || s.Tax != "" || s.Total != "447.00" || s.StartingBalance != "-12.50" {
 		t.Errorf("subtotal/discount/tax/total/startingBalance = %s/%s/%q/%s/%s", s.Subtotal, s.Discount, s.Tax, s.Total, s.StartingBalance)
 	}
-	if len(s.Lines) != 0 || len(s.Taxes) != 0 || len(s.Payments) != 0 {
-		t.Errorf("lines %d, taxes %d, payments %d; want none", len(s.Lines), len(s.Taxes), len(s.Payments))
+	if len(s.Lines) != 0 || len(s.Taxes) != 0 || len(s.Payments) != 0 || len(s.CreditNotes)+len(s.Refunds)+len(s.Disputes) != 0 {
+		t.Errorf("lines %d, taxes %d, payments %d, credit notes %d, refunds %d, disputes %d; want none",
+			len(s.Lines), len(s.Taxes), len(s.Payments), len(s.CreditNotes), len(s.Refunds), len(s.Disputes))
 	}
 	want := []string{billingv1alpha1.EventReasonInvoiceIssued, billingv1alpha1.EventReasonInvoicePaymentFailed}
 	if got := rec.reasons(); !slices.Equal(got, want) {

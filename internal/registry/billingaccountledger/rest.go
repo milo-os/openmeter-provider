@@ -6,9 +6,11 @@
 //
 // A BillingAccountLedger is read-only and never stored. It's read with a
 // GET or a LIST in the billing account's namespace (its organization's),
-// named after the account, and worked out on each request from the
-// account's Invoices by billing's ledger.Build. The rules are billing's on
-// purpose: this server only finds the invoices. Milo has already
+// named after the account, and worked out on each request by billing's
+// ledger.Build, from the account's Invoices and from the balance Stripe
+// holds for the customer, which stripe-provider reports on the account's
+// StripeCustomer. The rules are billing's on purpose: this server only
+// finds the invoices and the balance. Milo has already
 // authenticated the caller and authorized billingaccountledgers.get or
 // .list in the request's parent before the request gets here.
 package billingaccountledger
@@ -38,7 +40,7 @@ var resource = usagev1alpha1.Resource("billingaccountledgers")
 
 // REST is the RESTStorage for BillingAccountLedger.
 type REST struct {
-	// milo reads BillingAccounts and Invoices from Milo.
+	// milo reads BillingAccounts, Invoices and StripeCustomers from Milo.
 	milo client.Reader
 	// now is the time a ledger is worked out as of; time.Now when nil.
 	now func() time.Time
@@ -54,9 +56,9 @@ var (
 )
 
 // NewREST returns the RESTStorage for BillingAccountLedger. milo must be a
-// cached reader that has BillingAccounts and Invoices: a request lists a
-// namespace's invoices once, whatever their number, and that list must not
-// be a call to Milo.
+// cached reader that has BillingAccounts, Invoices and StripeCustomers: a
+// request lists a namespace's invoices once, whatever their number, and
+// that list must not be a call to Milo.
 func NewREST(milo client.Reader) *REST {
 	return &REST{milo: milo}
 }
@@ -108,13 +110,18 @@ func (r *REST) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runt
 	if err != nil {
 		return nil, err
 	}
-	built := r.build(&account, invoices[name])
+	customer, err := r.customer(ctx, &account)
+	if err != nil {
+		return nil, err
+	}
+	built := r.build(&account, invoices[name], customer)
 	return &built, nil
 }
 
 // List returns the ledger of every billing account in the request's
-// namespace, by name. It reads the namespace's billing accounts and its
-// invoices once each, and groups the invoices by account.
+// namespace, by name. It reads the namespace's billing accounts, its
+// invoices and its Stripe customers once each, and groups the invoices by
+// account.
 func (r *REST) List(ctx context.Context, options *metainternalversion.ListOptions) (runtime.Object, error) {
 	namespace, err := requestNamespace(ctx)
 	if err != nil {
@@ -135,6 +142,11 @@ func (r *REST) List(ctx context.Context, options *metainternalversion.ListOption
 		return nil, err
 	}
 
+	customers, err := r.customersByName(ctx, namespace)
+	if err != nil {
+		return nil, err
+	}
+
 	list := &usagev1alpha1.BillingAccountLedgerList{Items: []usagev1alpha1.BillingAccountLedger{}}
 	for i := range accounts.Items {
 		account := &accounts.Items[i]
@@ -146,7 +158,7 @@ func (r *REST) List(ctx context.Context, options *metainternalversion.ListOption
 		if options != nil && options.LabelSelector != nil && !options.LabelSelector.Empty() {
 			continue
 		}
-		list.Items = append(list.Items, r.build(account, invoices[account.Name]))
+		list.Items = append(list.Items, r.build(account, invoices[account.Name], balanceOf(customers[account.Name], account)))
 	}
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
 	return list, nil
@@ -168,8 +180,9 @@ func (r *REST) invoicesByAccount(ctx context.Context, namespace string) (map[str
 	return byAccount, nil
 }
 
-// build is the account's ledger from its invoices.
-func (r *REST) build(account *billingv1alpha1.BillingAccount, invoices []billingv1alpha1.Invoice) usagev1alpha1.BillingAccountLedger {
+// build is the account's ledger from its invoices and its customer's
+// balance.
+func (r *REST) build(account *billingv1alpha1.BillingAccount, invoices []billingv1alpha1.Invoice, customer customerBalance) usagev1alpha1.BillingAccountLedger {
 	now := time.Now()
 	if r.now != nil {
 		now = r.now()
@@ -182,7 +195,7 @@ func (r *REST) build(account *billingv1alpha1.BillingAccount, invoices []billing
 			// never created.
 			CreationTimestamp: account.CreationTimestamp,
 		},
-		Status: ledger.Build(invoices, now),
+		Status: ledger.Build(ledgerAccount(invoices, customer), now),
 	}
 }
 

@@ -5,8 +5,8 @@
 // APIService), after authenticating the caller and authorizing the request
 // in its parent organization or project. It stores nothing: every UsageQuery
 // is answered from OpenMeter, scoped with BillingAccounts and Projects read
-// from Milo, and every BillingAccountLedger from the account's Invoices in
-// Milo.
+// from Milo, and every BillingAccountLedger from the account's Invoices and
+// its StripeCustomer's balance in Milo.
 package apiserver
 
 import (
@@ -68,8 +68,8 @@ func init() {
 
 // ExtraConfig is what the usage server needs beyond the generic API server.
 type ExtraConfig struct {
-	// MiloCache reads BillingAccounts, Invoices, MeterDefinitions and
-	// Projects from Milo. It is started by the server.
+	// MiloCache reads BillingAccounts, Invoices, MeterDefinitions, Projects
+	// and StripeCustomers from Milo. It is started by the server.
 	MiloCache cache.Cache
 	// MiloObjects are the kinds MiloCache must have synced before the server
 	// is ready.

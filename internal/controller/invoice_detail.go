@@ -21,14 +21,16 @@ import (
 )
 
 // Invoice detail: when an invoice was issued and voided, its amounts before
-// the total, its lines, its tax by jurisdiction and its payments. Billing's
+// the total, its lines, its tax by jurisdiction, its payments, and the
+// credit notes, refunds and chargebacks against it. Billing's
 // "invoice detail and account ledger" design adds them to Invoice.status,
 // and its account ledger is worked out from them.
 //
 // An invoice the invoice writer made has a StripeInvoice, which holds all
 // of it (see projectWriterInvoiceDetail). Any other invoice gets the dates
 // and amounts already read for it, and no lines, taxes or payments (see
-// projectOpenMeterInvoiceDetail and projectStripeInvoiceDetail). Nothing
+// projectOpenMeterInvoiceDetail and projectStripeInvoiceDetail), so a
+// refund or a chargeback on one of those isn't shown. Nothing
 // here calls Stripe. docs/invoice-writer.md lists every field's source.
 
 // writerDetail is what one pass over an account's invoices reads once to
@@ -189,6 +191,8 @@ func projectInvoiceDetail(
 //	startingBalance
 //	taxes                       status.taxes, with Stripe's reason mapped (see invoiceTaxReasons)
 //	payments                    status.payments, with the account's PaymentMethod named
+//	creditNotes, refunds,       the same in status
+//	disputes
 //	lines                       spec.lines joined with status.lines by key (see writerInvoiceLines)
 //
 // paymentMethods are the account's PaymentMethod names by Stripe payment
@@ -233,6 +237,9 @@ func projectWriterInvoiceDetail(
 
 	s.Taxes = invoiceTaxes(si.Status.Taxes)
 	s.Payments = invoicePayments(si.Status.Payments, paymentMethods)
+	s.CreditNotes = invoiceCreditNotes(si.Status.CreditNotes)
+	s.Refunds = invoiceRefunds(si.Status.Refunds)
+	s.Disputes = invoiceDisputes(si.Status.Disputes)
 	if lines, ok := writerInvoiceLines(si, inv, customChargePricing, obj.Namespace); ok {
 		s.Lines = lines
 	}
@@ -241,8 +248,9 @@ func projectWriterInvoiceDetail(
 // projectOpenMeterInvoiceDetail fills in what's already known about an
 // invoice the invoice writer didn't make, one OpenMeter's Stripe app wrote:
 // when it was issued and voided, and OpenMeter's own subtotal, discount and
-// tax, which its total is made of. It has no lines, taxes or payments: the
-// ledger takes amountPaid at paidAt as its one payment.
+// tax, which its total is made of. It has no lines, taxes, payments, credit
+// notes, refunds or disputes: the ledger takes amountPaid at paidAt as its
+// one payment.
 func projectOpenMeterInvoiceDetail(s *billingv1alpha1.InvoiceStatus, inv om.Invoice, inStripe *stripe.Invoice) {
 	switch {
 	case inv.IssuedAt != nil:
@@ -370,8 +378,11 @@ func invoiceTaxReason(stripeReason string) billingv1alpha1.InvoiceTaxReason {
 
 // The most entries Invoice.status takes.
 const (
-	maxInvoiceTaxes    = 50
-	maxInvoicePayments = 50
+	maxInvoiceTaxes       = 50
+	maxInvoicePayments    = 50
+	maxInvoiceCreditNotes = 50
+	maxInvoiceRefunds     = 50
+	maxInvoiceDisputes    = 20
 )
 
 // What billing's schema takes for an amount, an amount that can't be
@@ -436,6 +447,9 @@ func invoicePayments(payments []stripev1alpha1.StripeInvoicePayment, paymentMeth
 			Status: status,
 			Amount: p.Amount,
 			Time:   p.Time,
+			// What the payer quoted with a bank transfer, or staff gave
+			// when recording a payment made outside Stripe.
+			Reference: truncate(p.Reference, 253),
 		}
 		if status == billingv1alpha1.InvoicePaymentStatusFailed {
 			payment.FailureReason = billingv1alpha1.DeclineReason(p.FailureReason)
@@ -466,6 +480,132 @@ var invoicePaymentStatuses = map[stripev1alpha1.StripeInvoicePaymentStatus]billi
 	stripev1alpha1.StripeInvoicePaymentStatusFailed:    billingv1alpha1.InvoicePaymentStatusFailed,
 	stripev1alpha1.StripeInvoicePaymentStatusPending:   billingv1alpha1.InvoicePaymentStatusPending,
 	stripev1alpha1.StripeInvoicePaymentStatusCanceled:  billingv1alpha1.InvoicePaymentStatusCanceled,
+}
+
+// invoiceCreditNotes are the StripeInvoice's credit notes as an Invoice's,
+// oldest first, voided ones included: the ledger takes a voided credit
+// note off again. An entry billing's schema would refuse is left out.
+func invoiceCreditNotes(notes []stripev1alpha1.StripeInvoiceCreditNote) []billingv1alpha1.InvoiceCreditNote {
+	if len(notes) > maxInvoiceCreditNotes {
+		notes = notes[len(notes)-maxInvoiceCreditNotes:]
+	}
+	var out []billingv1alpha1.InvoiceCreditNote
+	for _, n := range notes {
+		status, ok := invoiceCreditNoteStatuses[n.Status]
+		if !ok || n.ID == "" || n.IssuedAt.IsZero() || !unsignedPattern.MatchString(n.Amount) {
+			continue
+		}
+		note := billingv1alpha1.InvoiceCreditNote{
+			ID:       truncate(n.ID, 253),
+			Status:   status,
+			Amount:   n.Amount,
+			IssuedAt: n.IssuedAt,
+			Reason:   invoiceCreditReason(n.Reason),
+			Memo:     truncate(n.Memo, 500),
+		}
+		if len(n.Number) <= 64 {
+			note.Number = n.Number
+		}
+		if status == billingv1alpha1.InvoiceCreditNoteStatusVoid {
+			note.VoidedAt = n.VoidedAt.DeepCopy()
+		}
+		out = append(out, note)
+	}
+	return out
+}
+
+// invoiceRefunds are the StripeInvoice's refunds as an Invoice's, oldest
+// first. creditNoteId is what tells the ledger a refund came with a credit
+// note: one without leaves the invoice charged in full in Stripe, and the
+// ledger takes it off the invoice itself.
+func invoiceRefunds(refunds []stripev1alpha1.StripeInvoiceRefund) []billingv1alpha1.InvoiceRefund {
+	if len(refunds) > maxInvoiceRefunds {
+		refunds = refunds[len(refunds)-maxInvoiceRefunds:]
+	}
+	var out []billingv1alpha1.InvoiceRefund
+	for _, r := range refunds {
+		status, ok := invoiceRefundStatuses[r.Status]
+		if !ok || r.ID == "" || r.Time.IsZero() || !unsignedPattern.MatchString(r.Amount) {
+			continue
+		}
+		out = append(out, billingv1alpha1.InvoiceRefund{
+			ID:           truncate(r.ID, 253),
+			Status:       status,
+			Amount:       r.Amount,
+			Time:         r.Time,
+			PaymentID:    truncate(r.PaymentID, 253),
+			CreditNoteID: truncate(r.CreditNoteID, 253),
+			Reason:       invoiceCreditReason(r.Reason),
+		})
+	}
+	return out
+}
+
+// invoiceDisputes are the StripeInvoice's disputes as an Invoice's, oldest
+// first: chargebacks, and inquiries that may become one.
+func invoiceDisputes(disputes []stripev1alpha1.StripeInvoiceDispute) []billingv1alpha1.InvoiceDispute {
+	if len(disputes) > maxInvoiceDisputes {
+		disputes = disputes[len(disputes)-maxInvoiceDisputes:]
+	}
+	var out []billingv1alpha1.InvoiceDispute
+	for _, d := range disputes {
+		status, ok := invoiceDisputeStatuses[d.Status]
+		if !ok || d.ID == "" || d.OpenedAt.IsZero() || !unsignedPattern.MatchString(d.Amount) {
+			continue
+		}
+		out = append(out, billingv1alpha1.InvoiceDispute{
+			ID:        truncate(d.ID, 253),
+			Status:    status,
+			Amount:    d.Amount,
+			OpenedAt:  d.OpenedAt,
+			ClosedAt:  d.ClosedAt.DeepCopy(),
+			PaymentID: truncate(d.PaymentID, 253),
+			// The bank's reason in Stripe's words: a display string.
+			Reason: truncate(d.Reason, 64),
+		})
+	}
+	return out
+}
+
+// stripe-provider's statuses for a credit note, a refund and a dispute, as
+// billing's. They share their names.
+var (
+	invoiceCreditNoteStatuses = map[stripev1alpha1.StripeInvoiceCreditNoteStatus]billingv1alpha1.InvoiceCreditNoteStatus{
+		stripev1alpha1.StripeInvoiceCreditNoteStatusIssued: billingv1alpha1.InvoiceCreditNoteStatusIssued,
+		stripev1alpha1.StripeInvoiceCreditNoteStatusVoid:   billingv1alpha1.InvoiceCreditNoteStatusVoid,
+	}
+	invoiceRefundStatuses = map[stripev1alpha1.StripeInvoiceRefundStatus]billingv1alpha1.InvoiceRefundStatus{
+		stripev1alpha1.StripeInvoiceRefundStatusSucceeded: billingv1alpha1.InvoiceRefundStatusSucceeded,
+		stripev1alpha1.StripeInvoiceRefundStatusPending:   billingv1alpha1.InvoiceRefundStatusPending,
+		stripev1alpha1.StripeInvoiceRefundStatusFailed:    billingv1alpha1.InvoiceRefundStatusFailed,
+		stripev1alpha1.StripeInvoiceRefundStatusCanceled:  billingv1alpha1.InvoiceRefundStatusCanceled,
+	}
+	invoiceDisputeStatuses = map[stripev1alpha1.StripeInvoiceDisputeStatus]billingv1alpha1.InvoiceDisputeStatus{
+		stripev1alpha1.StripeInvoiceDisputeStatusInquiry: billingv1alpha1.InvoiceDisputeStatusInquiry,
+		stripev1alpha1.StripeInvoiceDisputeStatusOpen:    billingv1alpha1.InvoiceDisputeStatusOpen,
+		stripev1alpha1.StripeInvoiceDisputeStatusWon:     billingv1alpha1.InvoiceDisputeStatusWon,
+		stripev1alpha1.StripeInvoiceDisputeStatusLost:    billingv1alpha1.InvoiceDisputeStatusLost,
+	}
+	invoiceCreditReasons = map[stripev1alpha1.StripeInvoiceCreditReason]billingv1alpha1.InvoiceCreditReason{
+		stripev1alpha1.StripeInvoiceCreditReasonDuplicate:             billingv1alpha1.InvoiceCreditReasonDuplicate,
+		stripev1alpha1.StripeInvoiceCreditReasonFraudulent:            billingv1alpha1.InvoiceCreditReasonFraudulent,
+		stripev1alpha1.StripeInvoiceCreditReasonOrderChange:           billingv1alpha1.InvoiceCreditReasonOrderChange,
+		stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory: billingv1alpha1.InvoiceCreditReasonProductUnsatisfactory,
+		stripev1alpha1.StripeInvoiceCreditReasonRequestedByCustomer:   billingv1alpha1.InvoiceCreditReasonRequestedByCustomer,
+		stripev1alpha1.StripeInvoiceCreditReasonOther:                 billingv1alpha1.InvoiceCreditReasonOther,
+	}
+)
+
+// invoiceCreditReason is billing's reason for a credit note or a refund. A
+// reason billing doesn't have is Other, and none stays none.
+func invoiceCreditReason(reason stripev1alpha1.StripeInvoiceCreditReason) billingv1alpha1.InvoiceCreditReason {
+	if reason == "" {
+		return ""
+	}
+	if mapped, ok := invoiceCreditReasons[reason]; ok {
+		return mapped
+	}
+	return billingv1alpha1.InvoiceCreditReasonOther
 }
 
 // invoicePaymentMethodType maps stripe-provider's payment method type to

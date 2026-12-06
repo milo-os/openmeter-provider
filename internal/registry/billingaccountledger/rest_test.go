@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,6 +22,7 @@ import (
 	"go.miloapis.com/billing/api/usage/ledger"
 	usagev1alpha1 "go.miloapis.com/billing/api/usage/v1alpha1"
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 )
 
 var now = time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
@@ -42,7 +44,33 @@ func (c *countingReader) List(ctx context.Context, list client.ObjectList, opts 
 }
 
 func account(namespace, name string) *billingv1alpha1.BillingAccount {
-	return &billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
+	return &billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{
+		Namespace: namespace, Name: name, UID: types.UID(namespace + "/" + name),
+	}}
+}
+
+// stripeCustomer is the StripeCustomer stripe-provider keeps for account:
+// named after it and controlled by it, with the customer's balance and the
+// transactions behind it.
+func stripeCustomer(account *billingv1alpha1.BillingAccount, balance string, transactions ...stripev1alpha1.StripeCustomerBalanceTransaction) *stripev1alpha1.StripeCustomer {
+	isController := true
+	return &stripev1alpha1.StripeCustomer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: account.Namespace, Name: account.Name,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: billingv1alpha1.GroupVersion.String(), Kind: "BillingAccount",
+				Name: account.Name, UID: account.UID, Controller: &isController,
+			}},
+		},
+		Spec: stripev1alpha1.StripeCustomerSpec{BillingAccountRef: stripev1alpha1.BillingAccountLocalRef{Name: account.Name}},
+		Status: stripev1alpha1.StripeCustomerStatus{
+			StripeCustomerID: "cus_" + account.Name, Balance: balance, BalanceTransactions: transactions,
+		},
+	}
+}
+
+func transaction(id, kind, amount string, at time.Time) stripev1alpha1.StripeCustomerBalanceTransaction {
+	return stripev1alpha1.StripeCustomerBalanceTransaction{ID: id, Type: kind, Amount: amount, Time: metav1.NewTime(at)}
 }
 
 func invoice(namespace, account, name, total string) *billingv1alpha1.Invoice {
@@ -60,6 +88,9 @@ func newREST(t *testing.T, objs ...client.Object) (*REST, *countingReader) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := billingv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := stripev1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	milo := &countingReader{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()}
@@ -103,24 +134,24 @@ func TestGet_IsBuildOverTheAccountsInvoices(t *testing.T) {
 		t.Fatalf("Get: %v", err)
 	}
 	got := obj.(*usagev1alpha1.BillingAccountLedger)
-	want := ledger.Build(mine, now)
+	want := ledger.Build(ledger.Account{Invoices: mine}, now)
 	if got.Status.Balance != "400.00" || got.Status.Balance != want.Balance || len(got.Status.Entries) != len(want.Entries) ||
 		!got.Status.RetrievedAt.Time.Equal(now) {
 		t.Errorf("status = balance %s with %d entries, want Build's %s with %d",
 			got.Status.Balance, len(got.Status.Entries), want.Balance, len(want.Entries))
 	}
 	for _, e := range got.Status.Entries {
-		if e.InvoiceRef.Name == "second-1" || e.InvoiceRef.Name == "other-1" {
+		if e.InvoiceRef == nil || e.InvoiceRef.Name == "second-1" || e.InvoiceRef.Name == "other-1" {
 			t.Errorf("the ledger holds another account's invoice %s", e.InvoiceRef.Name)
 		}
 	}
 	if got.Name != "main" || got.Namespace != "organization-acme" {
 		t.Errorf("object = %s/%s", got.Namespace, got.Name)
 	}
-	// The account, and one list of the namespace's invoices: never a read
-	// per invoice.
-	if milo.gets != 1 || milo.lists != 1 {
-		t.Errorf("read Milo with %d gets and %d lists for 40 invoices, want 1 and 1", milo.gets, milo.lists)
+	// The account, its Stripe customer, and one list of the namespace's
+	// invoices: never a read per invoice.
+	if milo.gets != 2 || milo.lists != 1 {
+		t.Errorf("read Milo with %d gets and %d lists for 40 invoices, want 2 and 1", milo.gets, milo.lists)
 	}
 }
 
@@ -162,9 +193,9 @@ func TestList_OneLedgerPerAccountInTheNamespace(t *testing.T) {
 	if len(got) != 3 || got["main"] != "140.00" || got["second"] != "7.50" || got["new"] != "0" {
 		t.Errorf("ledgers = %v, want main 140.00, second 7.50 and an empty new", got)
 	}
-	// The accounts and the invoices, once each.
-	if milo.gets != 0 || milo.lists != 2 {
-		t.Errorf("read Milo with %d gets and %d lists, want 0 and 2", milo.gets, milo.lists)
+	// The accounts, the invoices and the Stripe customers, once each.
+	if milo.gets != 0 || milo.lists != 3 {
+		t.Errorf("read Milo with %d gets and %d lists, want 0 and 3", milo.gets, milo.lists)
 	}
 
 	// kubectl get --field-selector metadata.name=second.
@@ -215,4 +246,168 @@ func TestScope(t *testing.T) {
 	if _, err := r.Get(request.WithNamespace(context.Background(), "organization-acme"), "main", &metav1.GetOptions{}); !apierrors.IsUnauthorized(err) {
 		t.Errorf("Get without a user = %v, want Unauthorized", err)
 	}
+}
+
+// Each of Stripe's balance transaction types is an Adjustment, an
+// Overpayment, or left out because an invoice or a credit note already
+// counts it. The types are every value of the Stripe client's
+// CustomerBalanceTransactionType (github.com/stripe/stripe-go/v87 v87.1.0).
+func TestBalanceChanges_EveryStripeType(t *testing.T) {
+	const (
+		adjustment  = string(ledger.BalanceChangeAdjustment)
+		overpayment = string(ledger.BalanceChangeOverpayment)
+		leftOut     = ""
+	)
+	stripeTypes := map[string]string{
+		"adjustment":             adjustment,
+		"initial":                adjustment,
+		"migration":              adjustment,
+		"invoice_overpaid":       overpayment,
+		"applied_to_invoice":     leftOut,
+		"unapplied_from_invoice": leftOut,
+		"invoice_too_small":      leftOut,
+		"invoice_too_large":      leftOut,
+		"credit_note":            leftOut,
+		// Types this provider doesn't expect to see. They move the balance,
+		// so they're entries, not silence.
+		"checkout_session_subscription_payment":          adjustment,
+		"checkout_session_subscription_payment_canceled": adjustment,
+		"unspent_receiver_credit":                        adjustment,
+		// One Stripe adds later.
+		"a_type_stripe_adds_later": adjustment,
+	}
+	for stripeType, want := range stripeTypes {
+		t.Run(stripeType, func(t *testing.T) {
+			tx := transaction("cbtxn_1", stripeType, "-12.50", now)
+			tx.Description, tx.Invoice = "Why", "in_1"
+			got := balanceChanges([]stripev1alpha1.StripeCustomerBalanceTransaction{tx}, map[string]string{"in_1": "main-2026-11"})
+			if want == leftOut {
+				if len(got) != 0 {
+					t.Fatalf("changes = %+v, want none: an invoice or credit note already counts it", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("changes = %+v, want one", got)
+			}
+			c := got[0]
+			// The amount keeps Stripe's sign, which is the ledger's.
+			if string(c.Kind) != want || c.ID != "cbtxn_1" || c.Amount != "-12.50" || !c.Time.Equal(now) || c.Description != "Why" {
+				t.Errorf("change = %+v, want a %s of -12.50", c, want)
+			}
+			// Only an overpayment names the invoice it came from.
+			wantInvoice := ""
+			if want == overpayment {
+				wantInvoice = "main-2026-11"
+			}
+			if c.InvoiceName != wantInvoice {
+				t.Errorf("invoice = %q, want %q", c.InvoiceName, wantInvoice)
+			}
+		})
+	}
+}
+
+func TestBalanceChanges(t *testing.T) {
+	got := balanceChanges([]stripev1alpha1.StripeCustomerBalanceTransaction{
+		// A debit: the customer owes more.
+		transaction("cbtxn_debit", "adjustment", "30.00", now),
+		transaction("cbtxn_credit", "adjustment", "-40.00", now.Add(time.Hour)),
+		// An overpayment of an invoice this account doesn't have.
+		{ID: "cbtxn_over", Type: "invoice_overpaid", Amount: "-5.00", Time: metav1.NewTime(now), Invoice: "in_unknown"},
+		// What can't be an entry is left out: no amount, no time.
+		transaction("cbtxn_bad", "adjustment", "lots", now),
+		{ID: "cbtxn_undated", Type: "adjustment", Amount: "-1.00"},
+	}, map[string]string{"in_1": "main-2026-11"})
+	if len(got) != 3 || got[0].Amount != "30.00" || got[1].Amount != "-40.00" ||
+		got[2].Kind != ledger.BalanceChangeOverpayment || got[2].InvoiceName != "" {
+		t.Errorf("changes = %+v", got)
+	}
+}
+
+// The customer's balance with Stripe is part of the ledger: a credit staff
+// gave is an entry, and credit Stripe applied to an invoice is why that
+// invoice's amountDue is below its total. Without the balance, the ledger
+// is out by what was applied.
+func TestGet_CustomerBalance(t *testing.T) {
+	main := account("organization-acme", "main")
+	// A 60.00 invoice Stripe took 15.00 of the customer's credit off.
+	inv := invoice("organization-acme", "main", "main-1", "60.00")
+	inv.Status.AmountDue = "45.00"
+	inv.Annotations = map[string]string{"openmeter.miloapis.com/stripeInvoiceId": "in_1"}
+	credit := transaction("cbtxn_credit", "adjustment", "-40.00", now.AddDate(0, -2, 0))
+	credit.Description = "Goodwill credit"
+	applied := transaction("cbtxn_applied", "applied_to_invoice", "15.00", now.AddDate(0, -1, 0))
+	applied.Invoice = "in_1"
+
+	t.Run("reported", func(t *testing.T) {
+		r, _ := newREST(t, main, inv, stripeCustomer(main, "-25.00", credit, applied))
+		obj, err := r.Get(in("organization-acme", "acme"), "main", &metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		s := obj.(*usagev1alpha1.BillingAccountLedger).Status
+		// 60.00 invoiced less 40.00 credit is 20.00, which is the 45.00
+		// still due less the 25.00 of credit left.
+		if s.Balance != "20.00" || s.CustomerBalance != "-25.00" || s.BalanceMismatch != "" || s.Totals.Adjusted != "-40.00" {
+			t.Errorf("balance %s, customerBalance %s, mismatch %q, adjusted %s", s.Balance, s.CustomerBalance, s.BalanceMismatch, s.Totals.Adjusted)
+		}
+		if len(s.Entries) != 2 || s.Entries[0].Type != usagev1alpha1.LedgerEntryBalanceAdjustment || s.Entries[0].Amount != "-40.00" ||
+			s.Entries[0].InvoiceRef != nil || s.Entries[0].Source == nil || s.Entries[0].Source.Description != "Goodwill credit" {
+			t.Errorf("entries = %+v, want the credit, then the invoice", s.Entries)
+		}
+	})
+
+	t.Run("not reported", func(t *testing.T) {
+		for name, objs := range map[string][]client.Object{
+			"no StripeCustomer":                  {main, inv},
+			"a StripeCustomer without a balance": {main, inv, stripeCustomer(main, "")},
+			"a balance that isn't a number":      {main, inv, stripeCustomer(main, "unknown")},
+		} {
+			r, _ := newREST(t, objs...)
+			obj, err := r.Get(in("organization-acme", "acme"), "main", &metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("%s: Get: %v", name, err)
+			}
+			// Nothing says where the 15.00 went, and the ledger says so.
+			if s := obj.(*usagev1alpha1.BillingAccountLedger).Status; s.CustomerBalance != "" || s.Balance != "60.00" || s.BalanceMismatch != "15.00" {
+				t.Errorf("%s: customerBalance %q, balance %s, mismatch %q", name, s.CustomerBalance, s.Balance, s.BalanceMismatch)
+			}
+		}
+	})
+
+	// A StripeCustomer left by an earlier account of the same name says
+	// nothing about this one.
+	t.Run("another account's", func(t *testing.T) {
+		earlier := main.DeepCopy()
+		earlier.UID = "an-earlier-account"
+		r, _ := newREST(t, main, inv, stripeCustomer(earlier, "-25.00", credit))
+		obj, err := r.Get(in("organization-acme", "acme"), "main", &metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if s := obj.(*usagev1alpha1.BillingAccountLedger).Status; s.CustomerBalance != "" || len(s.Entries) != 1 {
+			t.Errorf("status = %+v, want the invoice and no balance", s)
+		}
+	})
+
+	// Each account of the namespace gets its own customer's balance.
+	t.Run("list", func(t *testing.T) {
+		second := account("organization-acme", "second")
+		other := account("organization-other", "main")
+		r, _ := newREST(t, main, second, other, inv,
+			stripeCustomer(main, "-25.00", credit, applied),
+			stripeCustomer(second, "0.00"),
+			stripeCustomer(other, "-999.00", transaction("cbtxn_other", "adjustment", "-999.00", now)))
+		obj, err := r.List(in("organization-acme", "acme"), &metainternalversion.ListOptions{})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		got := map[string]string{}
+		for _, l := range obj.(*usagev1alpha1.BillingAccountLedgerList).Items {
+			got[l.Name] = l.Status.CustomerBalance + " " + l.Status.Balance + " " + l.Status.BalanceMismatch
+		}
+		if len(got) != 2 || got["main"] != "-25.00 20.00 " || got["second"] != "0.00 0.00 " {
+			t.Errorf("ledgers = %v", got)
+		}
+	})
 }

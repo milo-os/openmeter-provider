@@ -29,6 +29,7 @@ import (
 	usagev1alpha1 "go.miloapis.com/billing/api/usage/v1alpha1"
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
+	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 )
 
 // fakeCache is a Milo cache backed by a fake client.
@@ -86,6 +87,9 @@ func newHandlerAs(t *testing.T, extra map[string][]string, objs ...client.Object
 
 	scheme := runtime.NewScheme()
 	if err := billingv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := stripev1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	milo := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{
@@ -433,5 +437,138 @@ func TestServer_BillingAccountLedgerTable(t *testing.T) {
 	}
 	if len(table.Rows) != 3 || len(table.ColumnDefinitions) != 4 || table.ColumnDefinitions[1].Name != "Balance" {
 		t.Errorf("table = %d rows, columns %+v", len(table.Rows), table.ColumnDefinitions)
+	}
+}
+
+// A served ledger with a credit note, a refund with and without one, a
+// chargeback lost and one still open, and credit staff gave the customer,
+// part of it applied to an invoice. Everything adds up to what Stripe says
+// is still owed.
+func TestServer_BillingAccountLedgerWithCreditsRefundsAndDisputes(t *testing.T) {
+	const ns, acct = "organization-acme", "acme-main"
+	at := func(day int) metav1.Time { return metav1.NewTime(time.Date(2026, 11, day, 9, 0, 0, 0, time.UTC)) }
+	closed := at(20)
+
+	credited := ledgerInvoice(ns, acct, "a-credited", "100.00", true)
+	credited.Status.CreditNotes = []billingv1alpha1.InvoiceCreditNote{{
+		ID: "cn_1", Number: "ACME-a-CN-01", Status: billingv1alpha1.InvoiceCreditNoteStatusIssued, Amount: "20.00",
+		IssuedAt: at(10), Reason: billingv1alpha1.InvoiceCreditReasonRequestedByCustomer, Memo: "Two days of downtime",
+	}}
+	credited.Status.Refunds = []billingv1alpha1.InvoiceRefund{{
+		ID: "re_1", Status: billingv1alpha1.InvoiceRefundStatusSucceeded, Amount: "20.00", Time: at(10),
+		PaymentID: "inpay_a-credited", CreditNoteID: "cn_1",
+	}}
+
+	refunded := ledgerInvoice(ns, acct, "b-refunded", "50.00", true)
+	refunded.Status.Refunds = []billingv1alpha1.InvoiceRefund{{
+		ID: "re_2", Status: billingv1alpha1.InvoiceRefundStatusSucceeded, Amount: "10.00", Time: at(12),
+		PaymentID: "inpay_b-refunded", Reason: billingv1alpha1.InvoiceCreditReasonDuplicate,
+	}}
+
+	lost := ledgerInvoice(ns, acct, "c-lost", "80.00", true)
+	lost.Status.Disputes = []billingv1alpha1.InvoiceDispute{{
+		ID: "dp_1", Status: billingv1alpha1.InvoiceDisputeStatusLost, Amount: "80.00", OpenedAt: at(14), ClosedAt: &closed,
+		PaymentID: "inpay_c-lost", Reason: "fraudulent",
+	}}
+
+	disputed := ledgerInvoice(ns, acct, "d-disputed", "30.00", true)
+	disputed.Status.Disputes = []billingv1alpha1.InvoiceDispute{{
+		ID: "dp_2", Status: billingv1alpha1.InvoiceDisputeStatusOpen, Amount: "30.00", OpenedAt: at(16), PaymentID: "inpay_d-disputed",
+	}}
+
+	// Stripe took 15.00 of the customer's credit off this one.
+	open := ledgerInvoice(ns, acct, "e-open", "60.00", false)
+	open.Status.AmountDue = "45.00"
+	open.Annotations = map[string]string{"openmeter.miloapis.com/stripeInvoiceId": "in_e"}
+
+	isController := true
+	customer := &stripev1alpha1.StripeCustomer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns, Name: acct,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "billing.miloapis.com/v1alpha1", Kind: "BillingAccount", Name: acct, UID: "uid-1", Controller: &isController,
+			}},
+		},
+		Status: stripev1alpha1.StripeCustomerStatus{
+			StripeCustomerID: "cus_acme",
+			Balance:          "-25.00",
+			BalanceTransactions: []stripev1alpha1.StripeCustomerBalanceTransaction{
+				{ID: "cbtxn_1", Type: "adjustment", Amount: "-40.00", Time: metav1.NewTime(time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC)), Description: "Goodwill credit"},
+				{ID: "cbtxn_2", Type: "applied_to_invoice", Amount: "15.00", Time: metav1.NewTime(time.Date(2026, 11, 1, 1, 12, 0, 0, time.UTC)), Invoice: "in_e"},
+			},
+		},
+	}
+
+	h := newHandler(t, credited, refunded, lost, disputed, open, customer)
+	code, out := do(t, h, http.MethodGet, ledgersPath+"/"+acct, nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d: %s", code, out)
+	}
+	var got usagev1alpha1.BillingAccountLedger
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decoding the response: %v", err)
+	}
+
+	var entries []string
+	for _, e := range got.Status.Entries {
+		ref := "-"
+		if e.InvoiceRef != nil {
+			ref = e.InvoiceRef.Name
+		}
+		entries = append(entries, string(e.Type)+" "+ref+" "+e.Amount)
+	}
+	want := []string{
+		"BalanceAdjustment - -40.00",
+		// Issued together on 1 November, by name.
+		"Invoice a-credited 100.00", "Invoice b-refunded 50.00", "Invoice c-lost 80.00", "Invoice d-disputed 30.00", "Invoice e-open 60.00",
+		// Paid two days later.
+		"Payment a-credited -100.00", "Payment b-refunded -50.00", "Payment c-lost -80.00", "Payment d-disputed -30.00",
+		// A credit note refunded to the customer: nothing owed either way.
+		"CreditNote a-credited -20.00", "Refund a-credited 20.00",
+		// A refund on its own: the ledger takes it off the invoice too.
+		"Refund b-refunded 10.00", "RefundCredit b-refunded -10.00",
+		// A chargeback puts the money back on what's owed until it's
+		// decided; one that's lost is gone.
+		"Dispute c-lost 80.00", "Dispute d-disputed 30.00", "DisputeLost c-lost -80.00",
+	}
+	if strings.Join(entries, "; ") != strings.Join(want, "; ") {
+		t.Errorf("entries =\n%s\nwant\n%s", strings.Join(entries, "\n"), strings.Join(want, "\n"))
+	}
+
+	s := got.Status
+	// 60.00 open less 40.00 credit, plus the 30.00 under an open chargeback.
+	// That is the 45.00 still due on the open invoice, less the 25.00 of
+	// credit left, plus the 30.00.
+	if s.Balance != "50.00" || s.CustomerBalance != "-25.00" || s.BalanceMismatch != "" {
+		t.Errorf("balance %s, customerBalance %s, mismatch %q; want 50.00, -25.00 and no mismatch", s.Balance, s.CustomerBalance, s.BalanceMismatch)
+	}
+	if tot := s.Totals; tot.Invoiced != "320.00" || tot.Paid != "260.00" || tot.CreditNotes != "30.00" || tot.Refunded != "30.00" ||
+		tot.Disputed != "110.00" || tot.Voided != "80.00" || tot.Adjusted != "-40.00" {
+		t.Errorf("totals = %+v", tot)
+	}
+	if s.Aging.Current != "45.00" || s.Aging.Overdue1To30 != "0.00" {
+		t.Errorf("aging = %+v, want the open invoice's 45.00 as current", s.Aging)
+	}
+
+	bySource := map[string]usagev1alpha1.LedgerEntry{}
+	for _, e := range s.Entries {
+		if e.Source != nil {
+			bySource[string(e.Type)+" "+e.Source.ID] = e
+		}
+	}
+	if e := bySource["BalanceAdjustment cbtxn_1"]; e.InvoiceRef != nil || e.Source.Description != "Goodwill credit" {
+		t.Errorf("adjustment = %+v (source %+v)", e, e.Source)
+	}
+	if e := bySource["CreditNote cn_1"]; e.Source.Number != "ACME-a-CN-01" || e.Source.Reason != "RequestedByCustomer" || e.Source.Description != "Two days of downtime" {
+		t.Errorf("credit note source = %+v", e.Source)
+	}
+	if e := bySource["Refund re_2"]; e.Source.PaymentID != "inpay_b-refunded" || e.Source.Reason != "Duplicate" {
+		t.Errorf("refund source = %+v", e.Source)
+	}
+	if e := bySource["DisputeLost dp_1"]; e.Source.Reason != "fraudulent" || !e.Time.Equal(&closed) {
+		t.Errorf("lost dispute = %+v (source %+v)", e, e.Source)
+	}
+	if _, listed := bySource["BalanceAdjustment cbtxn_2"]; listed {
+		t.Error("the credit applied to the invoice is an entry: the invoice's amountDue already counts it")
 	}
 }
