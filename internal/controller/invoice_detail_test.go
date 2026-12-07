@@ -778,6 +778,57 @@ func TestInvoiceDetail_CreditNoteRefundAndDispute(t *testing.T) {
 	h.wantEvents(billingv1alpha1.EventReasonInvoiceIssued, billingv1alpha1.EventReasonInvoicePaymentSucceeded)
 }
 
+// A credit note settled outside Stripe, such as a refund made by bank
+// transfer. stripe-provider reports that part as a refund named after the
+// credit note, and it has to reach the Invoice as billing's rule has it: a
+// Succeeded refund with the credit note's id and no payment. Without it the
+// ledger would show credit the account doesn't hold.
+func TestInvoiceDetail_CreditNoteSettledOutOfBand(t *testing.T) {
+	h := newDetailHarness(t, accountCard()...)
+	paidAt := detailIssuedAt.Add(4 * time.Second)
+	creditedAt := metav1.NewTime(detailIssuedAt.AddDate(0, 0, 5))
+	h.step(om.InvoiceStatusPaid, paidInStripe(), func(s *stripev1alpha1.StripeInvoiceStatus) {
+		s.State, s.AmountPaid, s.AmountRemaining = stripev1alpha1.StripeInvoiceStatePaid, "483.88", "0.00"
+		s.Payments = []stripev1alpha1.StripeInvoicePayment{cardPayment(stripev1alpha1.StripeInvoicePaymentStatusSucceeded, paidAt)}
+		s.CreditNotes = []stripev1alpha1.StripeInvoiceCreditNote{{
+			ID: "cn_1", Number: "ACME-1-CN-01", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued, Amount: "40.00",
+			IssuedAt: creditedAt, Reason: stripev1alpha1.StripeInvoiceCreditReasonRequestedByCustomer,
+		}}
+		// As stripe-provider lists a credit note's out_of_band_amount.
+		s.Refunds = []stripev1alpha1.StripeInvoiceRefund{{
+			ID: "cn_1-out-of-band", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: "40.00", Time: creditedAt,
+			CreditNoteID: "cn_1", Reason: stripev1alpha1.StripeInvoiceCreditReasonRequestedByCustomer,
+		}}
+	})
+
+	s := h.invoice().Status
+	if len(s.Refunds) != 1 {
+		t.Fatalf("refunds = %+v, want the out-of-band one", s.Refunds)
+	}
+	r := s.Refunds[0]
+	if r.ID != "cn_1-out-of-band" || r.Status != billingv1alpha1.InvoiceRefundStatusSucceeded || r.Amount != "40.00" ||
+		r.CreditNoteID != "cn_1" || r.PaymentID != "" || !r.Time.Equal(&creditedAt) {
+		t.Errorf("refund = %+v, want Succeeded, creditNoteId cn_1 and no paymentId", r)
+	}
+	// The credit note it names is on the invoice too.
+	if len(s.CreditNotes) != 1 || s.CreditNotes[0].ID != r.CreditNoteID || s.CreditNotes[0].Amount != "40.00" {
+		t.Errorf("credit notes = %+v", s.CreditNotes)
+	}
+
+	// The credit note takes 40.00 off and the refund puts it back: the
+	// money left, so the account holds no credit.
+	status, entries := ledgerOf(h.invoice())
+	if want := []string{"Invoice 483.88", "Payment -483.88", "CreditNote -40.00", "Refund 40.00"}; !slices.Equal(entries, want) ||
+		status.Balance != "0.00" || status.BalanceMismatch != "" {
+		t.Errorf("ledger = %v, balance %s, mismatch %q; want %v", entries, status.Balance, status.BalanceMismatch, want)
+	}
+	// Because it names its credit note, the ledger doesn't take it off the
+	// invoice a second time, as it does for a refund made on its own.
+	if src := status.Entries[3].Source; src == nil || src.ID != "cn_1-out-of-band" || src.PaymentID != "" {
+		t.Errorf("refund entry's source = %+v", src)
+	}
+}
+
 // What billing's schema would refuse is left out or left off, so one bad
 // entry can't stop the invoice's status being written.
 func TestInvoiceCreditNotesRefundsAndDisputes(t *testing.T) {
