@@ -172,6 +172,20 @@ The days are written with the lines, before the invoice is marked to
 finalize. A change to them afterwards holds the invoice, as a change to
 its lines does.
 
+### Memo
+
+Staff can give a contract an invoice memo, printed for the customer in
+the Stripe invoice's memo (billing's `invoice-memos.md`). The provider
+puts the contract's memo (`status.contract.invoiceMemo` on the account) on
+the `StripeInvoice` as `spec.memo` when the invoice's billing period
+overlaps the contract, from its start to when it stopped. Other invoices
+have no memo.
+
+A memo that staff change before the invoice is marked to finalize is
+written again. One that changes afterwards is
+left off that invoice, which keeps the memo it was written with, and isn't
+held: the next invoice carries it.
+
 Before telling OpenMeter the draft is written, the provider checks Stripe's
 subtotal less discounts against OpenMeter's amount less discounts. Tax
 isn't compared: Custom Invoicing works out none, and Stripe Tax does.
@@ -211,8 +225,9 @@ again only if the reason changes. Causes:
 - more than 250 lines;
 - lines, or its charges' due days, changed after the invoice was marked to
   finalize;
-- a `StripeInvoice` CRD from before `spec.daysUntilDue`, which drops a
-  charge's due days: stripe-provider has to be updated first.
+- a `StripeInvoice` CRD from before `spec.daysUntilDue` or `spec.memo`,
+  which drops a charge's due days or the memo: stripe-provider has to be
+  updated first.
 
 Events expire, so each account also has two gauges to alert on, set on
 every reconcile:

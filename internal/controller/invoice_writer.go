@@ -240,6 +240,7 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 	if held != "" {
 		return heldInvoice(held)
 	}
+	memo := invoiceMemo(account, inv)
 
 	key := types.NamespacedName{Namespace: account.Namespace, Name: stripeInvoiceNameFor(inv.Id)}
 	var si stripev1alpha1.StripeInvoice
@@ -249,7 +250,7 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 		if len(lines) == 0 {
 			return r.deleteEmptyInvoice(ctx, account, inv)
 		}
-		si = r.desiredStripeInvoice(account, inv, lines, daysUntilDue)
+		si = r.desiredStripeInvoice(account, inv, lines, daysUntilDue, memo)
 		if err := controllerutil.SetOwnerReference(account, &si, r.Scheme()); err != nil {
 			return fmt.Errorf("own StripeInvoice: %w", err)
 		}
@@ -257,7 +258,7 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 			return fmt.Errorf("create StripeInvoice %s: %w", key.Name, err)
 		}
 		r.event(account, "Normal", EventReasonInvoiceWriter, "Writing OpenMeter invoice %s to Stripe as StripeInvoice %s", inv.Id, key.Name)
-		return dueDaysDropped(&si, daysUntilDue)
+		return dropped(&si, daysUntilDue, memo)
 	case err != nil:
 		return fmt.Errorf("get StripeInvoice %s: %w", key.Name, err)
 	}
@@ -275,10 +276,11 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 		base := si.DeepCopy()
 		si.Spec.Lines = lines
 		si.Spec.DaysUntilDue = daysUntilDue
+		si.Spec.Memo = memo
 		if err := r.Patch(ctx, &si, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return fmt.Errorf("update StripeInvoice %s's lines: %w", si.Name, err)
 		}
-		return dueDaysDropped(&si, daysUntilDue)
+		return dropped(&si, daysUntilDue, memo)
 	}
 	// The due days are set before the invoice is marked to finalize, and
 	// stripe-provider writes the draft again for them, so it's finalized
@@ -294,6 +296,18 @@ func (r *BillingAccountReconciler) syncInvoiceToWriter(ctx context.Context, acco
 			return fmt.Errorf("update StripeInvoice %s's due days: %w", si.Name, err)
 		}
 		return dueDaysDropped(&si, daysUntilDue)
+	}
+	// A contract memo changed after the invoice is marked to finalize is
+	// left off it: Stripe keeps the memo it was written
+	// with, and holding the invoice over its memo would hold its payment.
+	// The next invoice carries the new memo.
+	if si.Spec.Memo != memo && !si.Spec.Finalize {
+		base := si.DeepCopy()
+		si.Spec.Memo = memo
+		if err := r.Patch(ctx, &si, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return fmt.Errorf("update StripeInvoice %s's memo: %w", si.Name, err)
+		}
+		return memoDropped(&si, memo)
 	}
 
 	switch inv.StatusDetails.ExtendedStatus {
@@ -422,8 +436,29 @@ func dueDaysDropped(si *stripev1alpha1.StripeInvoice, want *int32) error {
 	return nil
 }
 
+// memoDropped holds the invoice when the API server didn't keep the memo
+// just written: a StripeInvoice CRD from before spec.memo prunes it.
+// Without this the writer would write it again every pass, and the
+// customer's invoice would go out without it.
+func memoDropped(si *stripev1alpha1.StripeInvoice, want string) error {
+	if want != "" && si.Spec.Memo == "" {
+		return heldInvoice(fmt.Sprintf(
+			"StripeInvoice %s didn't keep spec.memo; its CRD needs the stripe-provider version that has it", si.Name))
+	}
+	return nil
+}
+
+// dropped holds the invoice when the API server didn't keep its due days
+// or its memo (see dueDaysDropped and memoDropped).
+func dropped(si *stripev1alpha1.StripeInvoice, daysUntilDue *int32, memo string) error {
+	if err := dueDaysDropped(si, daysUntilDue); err != nil {
+		return err
+	}
+	return memoDropped(si, memo)
+}
+
 // desiredStripeInvoice is the StripeInvoice that writes inv.
-func (r *BillingAccountReconciler) desiredStripeInvoice(account *billingv1alpha1.BillingAccount, inv om.Invoice, lines []stripev1alpha1.StripeInvoiceLine, daysUntilDue *int32) stripev1alpha1.StripeInvoice {
+func (r *BillingAccountReconciler) desiredStripeInvoice(account *billingv1alpha1.BillingAccount, inv om.Invoice, lines []stripev1alpha1.StripeInvoiceLine, daysUntilDue *int32, memo string) stripev1alpha1.StripeInvoice {
 	return stripev1alpha1.StripeInvoice{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      stripeInvoiceNameFor(inv.Id),
@@ -436,6 +471,7 @@ func (r *BillingAccountReconciler) desiredStripeInvoice(account *billingv1alpha1
 			Currency:          string(inv.Currency),
 			Lines:             lines,
 			DaysUntilDue:      daysUntilDue,
+			Memo:              memo,
 			Source: &stripev1alpha1.StripeInvoiceSource{
 				System:    stripev1alpha1.StripeInvoiceSourceOpenMeter,
 				InvoiceID: inv.Id,
