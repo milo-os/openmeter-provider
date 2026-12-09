@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package apiserver is the usage.billing.miloapis.com aggregated API server.
-// Milo proxies UsageQuery requests to it (via an APIService), after
-// authenticating the caller and authorizing the request in its parent
-// organization or project. It stores nothing: every UsageQuery is answered
-// from OpenMeter, scoped with BillingAccounts and Projects read from Milo.
+// Milo proxies UsageQuery and BillingAccountLedger requests to it (via an
+// APIService), after authenticating the caller and authorizing the request
+// in its parent organization or project. It stores nothing: every UsageQuery
+// is answered from OpenMeter, scoped with BillingAccounts and Projects read
+// from Milo, and every BillingAccountLedger from the account's Invoices and
+// its StripeCustomer's balance in Milo.
 package apiserver
 
 import (
@@ -30,6 +32,7 @@ import (
 	"go.miloapis.com/billing/api/usage/openapi"
 	usagev1alpha1 "go.miloapis.com/billing/api/usage/v1alpha1"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
+	"go.miloapis.com/openmeter-provider/internal/registry/billingaccountledger"
 	"go.miloapis.com/openmeter-provider/internal/registry/usagequery"
 )
 
@@ -44,10 +47,12 @@ func init() {
 	utilruntime.Must(usagev1alpha1.AddToScheme(Scheme))
 
 	// The generic API server expects an internal version of every type it
-	// serves; UsageQuery has a single version, so it doubles as internal.
+	// serves; each has a single version, so it doubles as internal.
 	Scheme.AddKnownTypes(schema.GroupVersion{Group: usagev1alpha1.GroupName, Version: runtime.APIVersionInternal},
 		&usagev1alpha1.UsageQuery{},
 		&usagev1alpha1.UsageQueryList{},
+		&usagev1alpha1.BillingAccountLedger{},
+		&usagev1alpha1.BillingAccountLedgerList{},
 	)
 
 	metav1.AddToGroupVersion(Scheme, schema.GroupVersion{Version: "v1"})
@@ -63,8 +68,8 @@ func init() {
 
 // ExtraConfig is what the usage server needs beyond the generic API server.
 type ExtraConfig struct {
-	// MiloCache reads BillingAccounts, MeterDefinitions and Projects from
-	// Milo. It is started by the server.
+	// MiloCache reads BillingAccounts, Invoices, MeterDefinitions, Projects
+	// and StripeCustomers from Milo. It is started by the server.
 	MiloCache cache.Cache
 	// MiloObjects are the kinds MiloCache must have synced before the server
 	// is ready.
@@ -112,15 +117,16 @@ func (c completedConfig) New() (*UsageServer, error) {
 
 	apiGroupInfo := genericapiserver.NewDefaultAPIGroupInfo(usagev1alpha1.GroupName, Scheme, metav1.ParameterCodec, Codecs)
 	apiGroupInfo.VersionedResourcesStorageMap[usagev1alpha1.SchemeGroupVersion.Version] = map[string]rest.Storage{
-		"usagequeries": usagequery.NewREST(c.ExtraConfig.MiloCache, c.ExtraConfig.OpenMeter),
+		"usagequeries":          usagequery.NewREST(c.ExtraConfig.MiloCache, c.ExtraConfig.OpenMeter),
+		"billingaccountledgers": billingaccountledger.NewREST(c.ExtraConfig.MiloCache),
 	}
 	if err := s.GenericAPIServer.InstallAPIGroup(&apiGroupInfo); err != nil {
 		return nil, err
 	}
 
 	// Serve only once the Milo cache has synced: before that, every query
-	// would see no billing accounts and answer with no usage. Post-start
-	// hooks gate /readyz.
+	// would see no billing accounts and answer with no usage, and every
+	// ledger would be NotFound or empty. Post-start hooks gate /readyz.
 	s.GenericAPIServer.AddPostStartHookOrDie("milo-cache", func(ctx genericapiserver.PostStartHookContext) error {
 		go func() {
 			if err := c.ExtraConfig.MiloCache.Start(ctx.Context); err != nil {

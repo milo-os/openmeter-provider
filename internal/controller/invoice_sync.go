@@ -292,6 +292,14 @@ func (r *BillingAccountReconciler) reconcileInvoices(
 	if err != nil {
 		return err
 	}
+	// The StripeInvoices the invoice writer made, which hold the detail of
+	// its invoices. Without them nothing is projected this pass: an
+	// invoice read without its StripeInvoice would lose its lines, taxes
+	// and payments until the next.
+	detail, err := r.newWriterDetail(ctx, account)
+	if err != nil {
+		return err
+	}
 	// The account's invoices as Stripe has them: OpenMeter's, with what
 	// Stripe knows and OpenMeter doesn't (credit notes, partial payments),
 	// and those staff created in Stripe. Without them (no Stripe customer
@@ -327,7 +335,7 @@ func (r *BillingAccountReconciler) reconcileInvoices(
 			// only finds a projection made by an earlier version that
 			// projected drafts. Close it out instead of leaving it Open.
 			if existing != nil {
-				if err := r.patchInvoiceStatus(ctx, existing, account, inv, nil); err != nil {
+				if err := r.patchInvoiceStatus(ctx, existing, account, inv, nil, detail); err != nil {
 					errs = append(errs, fmt.Errorf("close out Invoice for deleted invoice %s: %w", inv.Id, err))
 				}
 			}
@@ -338,9 +346,9 @@ func (r *BillingAccountReconciler) reconcileInvoices(
 		}
 
 		if existing != nil {
-			err = r.patchInvoiceStatus(ctx, existing, account, inv, inStripe)
+			err = r.patchInvoiceStatus(ctx, existing, account, inv, inStripe, detail)
 		} else {
-			err = r.createInvoice(ctx, account, inv, invoiceName(account.Name, inv), inStripe)
+			err = r.createInvoice(ctx, account, inv, invoiceName(account.Name, inv), inStripe, detail)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("upsert invoice %s: %w", inv.Id, err))
@@ -415,6 +423,7 @@ func (r *BillingAccountReconciler) createInvoice(
 	inv om.Invoice,
 	name string,
 	inStripe *stripe.Invoice,
+	detail *writerDetail,
 ) error {
 	obj := &billingv1alpha1.Invoice{
 		ObjectMeta: metav1.ObjectMeta{
@@ -458,9 +467,9 @@ func (r *BillingAccountReconciler) createInvoice(
 			return fmt.Errorf("invoice %s maps to Invoice %s/%s, which already projects invoice %q",
 				inv.Id, account.Namespace, name, got)
 		}
-		return r.patchInvoiceStatus(ctx, &existing, account, inv, inStripe)
+		return r.patchInvoiceStatus(ctx, &existing, account, inv, inStripe, detail)
 	}
-	return r.patchInvoiceStatus(ctx, obj, account, inv, inStripe)
+	return r.patchInvoiceStatus(ctx, obj, account, inv, inStripe, detail)
 }
 
 // invoiceAmounts returns the Milo amountPaid/amountDue for an invoice in
@@ -485,7 +494,9 @@ func invoiceAmounts(inv om.Invoice, phase billingv1alpha1.InvoicePhase) (paid, d
 }
 
 // patchInvoiceStatus projects inv onto obj.status, with the amounts Stripe
-// has for it when inStripe, its Stripe invoice, is known. Spec is immutable
+// has for it when inStripe, its Stripe invoice, is known, and the detail of
+// its StripeInvoice when the invoice writer made it (detail; see
+// invoice_detail.go). Spec is immutable
 // and never touched here. This provider is the sole writer of
 // Invoice.status (see the CRD's own doc comment: "Populated exclusively by
 // the invoicing provider"), so a plain read-modify-write is safe — unlike
@@ -496,6 +507,7 @@ func (r *BillingAccountReconciler) patchInvoiceStatus(
 	account *billingv1alpha1.BillingAccount,
 	inv om.Invoice,
 	inStripe *stripe.Invoice,
+	detail *writerDetail,
 ) error {
 	now := time.Now()
 	documentURI, refreshed := r.invoiceDocumentURI(ctx, obj, inv, inStripe, now)
@@ -505,7 +517,7 @@ func (r *BillingAccountReconciler) patchInvoiceStatus(
 		annotations[InvoiceDocumentFetchedAtAnnotation] = now.UTC().Format(time.RFC3339)
 	}
 	addStripeInvoiceAnnotations(annotations, inStripe)
-	attemptEvent, attempts := r.paymentAttemptEvent(ctx, obj, inStripe)
+	attemptEvent, attempts := r.paymentAttemptEvent(ctx, obj, inStripe, detail.stripeInvoice(inv.Id))
 	if attempts != "" {
 		annotations[PaymentAttemptsReportedAnnotation] = attempts
 	}
@@ -539,6 +551,9 @@ func (r *BillingAccountReconciler) patchInvoiceStatus(
 	if r.InvoiceWriter.wrote(inv) && inStripe != nil && inStripe.Number != "" &&
 		strings.EqualFold(inStripe.Currency, string(inv.Currency)) {
 		obj.Status.Total = stripe.FormatAmount(inStripe.Total, inStripe.Currency)
+	}
+	if err := projectInvoiceDetail(ctx, obj, inv, inStripe, detail); err != nil {
+		return fmt.Errorf("project the detail of Invoice %s/%s: %w", obj.Namespace, obj.Name, err)
 	}
 	if refreshed {
 		obj.Status.DocumentURI = documentURI

@@ -6,8 +6,10 @@
 // It reuses the controller-manager's --server-config file for the Milo
 // kubeconfig and the OpenMeter connection, and takes the standard generic
 // API server flags for serving, authentication and authorization (delegated
-// to Milo, as for any aggregated API server). It stores nothing, so it runs
-// without etcd and without admission plugins.
+// to Milo, as for any aggregated API server). It stores nothing (a
+// BillingAccountLedger is worked out from Invoices and the customer's
+// balance on each read), so it runs without etcd and without admission
+// plugins.
 package apiserver
 
 import (
@@ -43,6 +45,7 @@ import (
 	"go.miloapis.com/openmeter-provider/internal/config"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 	"go.miloapis.com/openmeter-provider/internal/registry/usagequery"
+	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 )
 
 var (
@@ -75,8 +78,9 @@ func NewOptions(version string) *Options {
 		Logs:    logsapi.NewLoggingConfiguration(),
 		Version: version,
 	}
-	// UsageQuery is never stored, and nothing needs admission or the core
-	// Kubernetes API, so none of them are configured.
+	// Neither UsageQuery nor BillingAccountLedger is stored, and nothing
+	// needs admission or the core Kubernetes API, so none of them are
+	// configured.
 	o.RecommendedOptions.Etcd = nil
 	o.RecommendedOptions.Admission = nil
 	o.RecommendedOptions.CoreAPI = nil
@@ -90,7 +94,7 @@ func NewCommand(version string) *cobra.Command {
 	o := NewOptions(version)
 	cmd := &cobra.Command{
 		Use:   "apiserver",
-		Short: "Run the usage.billing.miloapis.com aggregated API server (UsageQuery, answered from OpenMeter)",
+		Short: "Run the usage.billing.miloapis.com aggregated API server (UsageQuery, answered from OpenMeter, and BillingAccountLedger, from the account's Invoices and its Stripe customer's balance)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return o.Run(cmd)
 		},
@@ -168,6 +172,9 @@ func (o *Options) Config(serverConfig *config.OpenMeterProviderOperator) (*usage
 	if err := billingv1alpha1.AddToScheme(miloScheme); err != nil {
 		return nil, err
 	}
+	if err := stripev1alpha1.AddToScheme(miloScheme); err != nil {
+		return nil, err
+	}
 	miloCache, err := cache.New(miloConfig, cache.Options{Scheme: miloScheme})
 	if err != nil {
 		return nil, fmt.Errorf("creating the Milo cache: %w", err)
@@ -186,8 +193,15 @@ func (o *Options) Config(serverConfig *config.OpenMeterProviderOperator) (*usage
 			MiloCache: miloCache,
 			MiloObjects: []client.Object{
 				&billingv1alpha1.BillingAccount{},
+				// A BillingAccountLedger is worked out from the account's
+				// Invoices and its StripeCustomer's balance, read from this
+				// cache and never from Milo on a request.
+				&billingv1alpha1.Invoice{},
 				&billingv1alpha1.MeterDefinition{},
 				project,
+				// stripe-provider reports the balance Stripe holds for the
+				// account's customer here.
+				&stripev1alpha1.StripeCustomer{},
 			},
 			OpenMeter: openMeterClient,
 		},

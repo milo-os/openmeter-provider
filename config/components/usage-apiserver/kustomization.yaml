@@ -1,8 +1,8 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 
-# Adds the usage.billing.miloapis.com aggregated API server (UsageQuery) to a
-# deployment. Pair it with components/milo-integration, which points it at
+# Adds the usage.billing.miloapis.com aggregated API server (UsageQuery and
+# BillingAccountLedger) to a deployment. Pair it with components/milo-integration, which points it at
 # Milo, and register it in Milo with components/usage-api-registration.
 #
 # List this component BEFORE milo-integration: components apply in order,
