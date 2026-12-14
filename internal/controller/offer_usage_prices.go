@@ -15,9 +15,8 @@ import (
 type OfferUsagePrice struct {
 	// ServicePricing is the snapshot of the Offer line the price is from.
 	ServicePricing billingv1alpha1.ServicePricingSnapshot
-	// ServiceKey is the Offer line's key. Offer lines don't carry their
-	// own key yet, so it's the pricing's name, which is what the key
-	// defaults to.
+	// ServiceKey is the Offer line's key: the pricing's name in a snapshot
+	// taken before keys existed.
 	ServiceKey string
 	// Match is the dimension value the rate is for, or nil for the
 	// catch-all rate and a pricing with one rate.
@@ -74,11 +73,20 @@ func OfferUsagePrices(offer *billingv1alpha1.Offer, definitions []billingv1alpha
 		}
 		out = append(out, OfferUsagePrice{
 			ServicePricing:  src.pricing,
-			ServiceKey:      src.pricing.Name,
+			ServiceKey:      serviceKey(src.pricing),
 			Match:           src.match,
 			MeterDefinition: definitionByMeter[src.pricing.Spec.Metric],
 			Card:            card,
 		})
 	}
 	return out, nil
+}
+
+// serviceKey is an Offer line's key: its snapshot's, or the pricing's name
+// in a snapshot taken before keys existed.
+func serviceKey(sp billingv1alpha1.ServicePricingSnapshot) string {
+	if sp.Key != "" {
+		return sp.Key
+	}
+	return sp.Name
 }

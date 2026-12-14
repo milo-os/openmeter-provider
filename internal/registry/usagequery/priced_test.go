@@ -128,6 +128,11 @@ func TestCreate_Priced(t *testing.T) {
 		sp.Discount = &billingv1alpha1.Discount{Percentage: 10}
 		return sp
 	}())
+	keyed := publishedOffer("keyed", func() billingv1alpha1.ServicePricingSnapshot {
+		sp := cpuPricing("cpu-contract-v2", billingv1alpha1.PricingRate{Flat: "1"})
+		sp.Key = "cpu"
+		return sp
+	}())
 	byRegion := publishedOffer("by-region", cpuPricing("cpu-regional",
 		billingv1alpha1.PricingRate{Match: &billingv1alpha1.DimensionMatch{Dimension: "region", Value: "us-east"}, Flat: "1"},
 		billingv1alpha1.PricingRate{Flat: "3"},
@@ -173,6 +178,11 @@ func TestCreate_Priced(t *testing.T) {
 			},
 		},
 		{
+			name:  "a line's own key",
+			query: pricedQuery([]string{"keyed"}),
+			want:  []string{"keyed cpu 00:00-00:00 24 vcpu-hour 24 0 24 USD"},
+		},
+		{
 			name:       "an Offer that isn't published",
 			query:      pricedQuery([]string{"missing"}),
 			wantErrMsg: `could not read Offer "missing"`,
@@ -181,7 +191,7 @@ func TestCreate_Priced(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			om := &fakeOpenMeter{customers: everyCustomer(), query: onePerHour}
-			r := pricedREST(pricedWorld(t, oldOffer, newOffer, discounted, byRegion), om)
+			r := pricedREST(pricedWorld(t, oldOffer, newOffer, discounted, keyed, byRegion), om)
 			if tt.tierStart != nil {
 				ts := metav1.NewTime(*tt.tierStart)
 				tt.query.Spec.Pricing.TierStartTime = &ts
