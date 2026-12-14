@@ -187,6 +187,7 @@ func (o *Options) Config(serverConfig *config.OpenMeterProviderOperator) (*usage
 			MiloObjects: []client.Object{
 				&billingv1alpha1.BillingAccount{},
 				&billingv1alpha1.MeterDefinition{},
+				&billingv1alpha1.Offer{},
 				project,
 			},
 			OpenMeter: openMeterClient,

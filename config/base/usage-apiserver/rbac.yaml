@@ -18,9 +18,9 @@ rules:
     resourceNames: ["extension-apiserver-authentication"]
     verbs: ["get", "list", "watch"]
   # Scoping a query: billing accounts, meters, and which organization owns a
-  # project.
+  # project. Pricing one: the Offers it names.
   - apiGroups: ["billing.miloapis.com"]
-    resources: ["billingaccounts", "meterdefinitions"]
+    resources: ["billingaccounts", "meterdefinitions", "offers"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["resourcemanager.miloapis.com"]
     resources: ["projects"]

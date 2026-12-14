@@ -1944,6 +1944,10 @@ func TestEndFees(t *testing.T) {
 			t.Fatalf("subscribe: %v", err)
 		}
 		id := state.Current.Id
+		// The subscription started on the anchor, not when the test runs.
+		sub := f.subscriptions[id]
+		sub.ActiveFrom = anchor
+		f.subscriptions[id] = sub
 		f.billingPeriods[id] = om.Period{From: month(period), To: month(period + 1)}
 		f.subItems[id] = []om.SubscriptionItem{{Key: "promo_fee"}, {Key: "rack_space"}}
 		return c, f, id
