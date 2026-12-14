@@ -33,6 +33,10 @@ type REST struct {
 	milo      client.Reader
 	openMeter openmeter.Client
 	customers *customerResolver
+	// now and usageSettleTime say how far the usage pipeline is complete
+	// for a priced query.
+	now             func() time.Time
+	usageSettleTime time.Duration
 }
 
 var (
@@ -48,7 +52,9 @@ func NewREST(milo client.Reader, openMeter openmeter.Client) *REST {
 	return &REST{
 		milo:      milo,
 		openMeter: openMeter,
-		customers: newCustomerResolver(openMeter),
+		customers:       newCustomerResolver(openMeter),
+		now:             time.Now,
+		usageSettleTime: DefaultUsageSettleTime,
 	}
 }
 
@@ -99,6 +105,10 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 		return nil, apierrors.NewForbidden(usageQueryResource, "", err)
 	}
 
+	if query.Spec.Pricing != nil && scope.Type != usagev1alpha1.UsageScopePlatform {
+		return nil, errPricingNotOnPlatform()
+	}
+
 	resolved, err := resolveScope(ctx, r.milo, scope, &query.Spec)
 	if err != nil {
 		return nil, err
@@ -115,6 +125,10 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 			"meters", query.Spec.Meters,
 			"startTime", query.Spec.StartTime.UTC().Format(time.RFC3339),
 			"endTime", query.Spec.EndTime.UTC().Format(time.RFC3339))
+	}
+
+	if query.Spec.Pricing != nil {
+		return r.createPriced(ctx, query, scope, resolved)
 	}
 
 	plans, err := planMeters(ctx, r.milo, &query.Spec)
@@ -171,6 +185,40 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 			Namespace: account.Namespace,
 			Name:      account.Name,
 		})
+	}
+	return query, nil
+}
+
+// createPriced fills in a priced query's status: the usage priced line by
+// line from the Offers it names, and how far the usage pipeline is
+// complete.
+func (r *REST) createPriced(ctx context.Context, query *usagev1alpha1.UsageQuery, scope usagev1alpha1.UsageScope, resolved *resolvedScope) (runtime.Object, error) {
+	if len(resolved.accounts) != 1 {
+		return nil, apierrors.NewBadRequest("a priced query must name exactly one billing account")
+	}
+	// Read before the usage, so it never claims more than was read.
+	complete := usageCompleteThrough(r.now(), r.usageSettleTime)
+
+	customers, err := r.customers.customers(ctx, resolved.accounts)
+	if err != nil {
+		return nil, apierrors.NewServiceUnavailable(fmt.Sprintf("looking up OpenMeter customers: %v", err))
+	}
+	p := &pricer{milo: r.milo, openMeter: r.openMeter, spec: &query.Spec}
+	if len(customers) == 1 {
+		p.customer = customers[0].id
+	}
+	lines, pricingErr := p.run(ctx)
+
+	account := resolved.accounts[0]
+	query.Status = usagev1alpha1.UsageQueryStatus{
+		Scope: scope,
+		BillingAccounts: []usagev1alpha1.BillingAccountReference{{
+			Namespace: account.Namespace,
+			Name:      account.Name,
+		}},
+		Lines:                lines,
+		PricingError:         pricingErr,
+		UsageCompleteThrough: complete,
 	}
 	return query, nil
 }

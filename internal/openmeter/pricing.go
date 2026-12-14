@@ -71,31 +71,44 @@ func (c *client) PlanUsageRateCards(ctx context.Context, planID string) ([]Usage
 			if !ok || feature.MeterSlug == nil {
 				return nil, fmt.Errorf("rate card %s: feature %s not found or has no meter", rc.Key, rc.Feature.Id)
 			}
-			price, err := usagePrice(rc.Price)
-			if err != nil {
-				return nil, fmt.Errorf("rate card %s: %w", rc.Key, err)
-			}
-			card := UsageRateCard{
-				Key:       rc.Key,
-				MeterSlug: *feature.MeterSlug,
-				Price:     price,
-				Discounts: percentageDiscount(rc.Discounts),
-			}
+			var filters map[string]om.FilterString
 			if feature.AdvancedMeterGroupByFilters != nil {
-				card.Filters = *feature.AdvancedMeterGroupByFilters
+				filters = *feature.AdvancedMeterGroupByFilters
 			}
-			if rc.BillingCadence != nil {
-				card.BillingCadence = *rc.BillingCadence
-			}
-			if rc.UnitConfig != nil {
-				if card.UnitConfig, err = unitConfig(*rc.UnitConfig); err != nil {
-					return nil, fmt.Errorf("rate card %s: %w", rc.Key, err)
-				}
+			card, err := NewUsageRateCard(rc, *feature.MeterSlug, filters)
+			if err != nil {
+				return nil, err
 			}
 			out = append(out, card)
 		}
 	}
 	return out, nil
+}
+
+// NewUsageRateCard converts a usage rate card, as this provider writes it
+// on a plan, into what pricing its usage takes. meterSlug and filters are
+// its feature's.
+func NewUsageRateCard(rc omv3.BillingRateCard, meterSlug string, filters map[string]om.FilterString) (UsageRateCard, error) {
+	price, err := usagePrice(rc.Price)
+	if err != nil {
+		return UsageRateCard{}, fmt.Errorf("rate card %s: %w", rc.Key, err)
+	}
+	card := UsageRateCard{
+		Key:       rc.Key,
+		MeterSlug: meterSlug,
+		Filters:   filters,
+		Price:     price,
+		Discounts: percentageDiscount(rc.Discounts),
+	}
+	if rc.BillingCadence != nil {
+		card.BillingCadence = *rc.BillingCadence
+	}
+	if rc.UnitConfig != nil {
+		if card.UnitConfig, err = unitConfig(*rc.UnitConfig); err != nil {
+			return UsageRateCard{}, fmt.Errorf("rate card %s: %w", rc.Key, err)
+		}
+	}
+	return card, nil
 }
 
 // usagePrice converts the usage prices this provider writes (unit and

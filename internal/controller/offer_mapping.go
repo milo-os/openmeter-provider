@@ -87,6 +87,9 @@ type offerMapping struct {
 	// CardTaxCodes maps each rate card key with its own tax to its Stripe
 	// tax code.
 	CardTaxCodes map[string]string
+	// usagePrices is the Offer line and rate of each usage rate card, in
+	// rate card order.
+	usagePrices []usagePriceSource
 }
 
 // setTaxCodeIDs points each taxed rate card at its OpenMeter tax code, given
@@ -204,6 +207,7 @@ func buildOfferMapping(offer *billingv1alpha1.Offer, meters map[string]meterInfo
 		CardFeatures: b.cardFeatures,
 		TaxCodes:     b.taxCodes,
 		CardTaxCodes: b.cardTaxCodes,
+		usagePrices:  b.usagePrices,
 	}, nil
 }
 
@@ -229,6 +233,17 @@ type mappingBuilder struct {
 
 	// pricedMetrics maps each metric to the usage pricing that bills it.
 	pricedMetrics map[string]string
+
+	// usagePrices records, for each usage rate card in order, the Offer
+	// line and rate it came from.
+	usagePrices []usagePriceSource
+}
+
+// usagePriceSource is the Offer line and rate a usage rate card prices.
+type usagePriceSource struct {
+	cardKey string
+	pricing billingv1alpha1.ServicePricingSnapshot
+	match   *billingv1alpha1.DimensionMatch
 }
 
 func (b *mappingBuilder) claimRateCardKey(key, pricing string) error {
@@ -362,6 +377,7 @@ func (b *mappingBuilder) addUsage(sp billingv1alpha1.ServicePricingSnapshot) err
 			return err
 		}
 		b.cardFeatures[feature.Key] = feature.Key
+		b.usagePrices = append(b.usagePrices, usagePriceSource{cardKey: feature.Key, pricing: sp, match: rate.Match})
 		b.taxRateCard(feature.Key, sp)
 		b.rateCards = append(b.rateCards, omv3.BillingRateCard{
 			Key:            feature.Key,
