@@ -102,13 +102,45 @@ func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
 
 		res := reconcileEntitlement(t, r, testBEName)
 
-		if len(omc.calls) != 0 {
-			t.Errorf("calls = %v, want none", omc.calls)
+		if len(omc.calls) != 1 || omc.calls[0] != "ListSubscriptions" {
+			t.Errorf("calls = %v, want only a check that nothing runs past the switch date", omc.calls)
 		}
 		assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
 		if res.RequeueAfter != 0 {
 			t.Errorf("RequeueAfter = %s, want nothing to come back for", res.RequeueAfter)
 		}
+	})
+
+	t.Run("after the switch date a subscription still running is stopped and reported", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 0, 3) }
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusActive}}
+		periodEnd := testSwitchDate.AddDate(0, 1, 0)
+		omc.schedule = openmeter.ContractStopSchedule{Subscription: &omc.subs[0], NextCheck: &periodEnd}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.scheduled) != 2 || !omc.scheduled[1].Equal(periodEnd) {
+			t.Errorf("scheduled = %v, want a cancel at the end of the current period, %s", omc.scheduled, periodEnd)
+		}
+		if len(omc.ensureCalls) != 0 {
+			t.Errorf("calls = %v, want the subscription never converged", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
+	})
+
+	t.Run("after the switch date a subscription that ended on it is fine", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.Add(time.Minute) }
+		// Still canceled, not yet inactive, ending on the switch date.
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusCanceled, ActiveTo: &testSwitchDate}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.scheduled) != 0 {
+			t.Errorf("scheduled = %v, want nothing", omc.scheduled)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
 	})
 
 	t.Run("an unreadable switch date leaves the subscription alone", func(t *testing.T) {

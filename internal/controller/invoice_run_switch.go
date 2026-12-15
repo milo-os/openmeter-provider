@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -44,9 +45,13 @@ const (
 	// doesn't end on the switch date, so it can't be canceled there without
 	// splitting a period. Someone has to look.
 	conditionReasonSwitchNotBillingDay = "InvoiceRunSwitchNotBillingDay"
-	// conditionReasonInvoicedByBilling: past the switch date. Billing
-	// invoices the account, and OpenMeter only meters it.
+	// conditionReasonInvoicedByBilling: past the switch date, with no
+	// subscription running past it. Billing invoices the account, and
+	// OpenMeter only meters it.
 	conditionReasonInvoicedByBilling = "InvoicedByBilling"
+	// conditionReasonSwitchMissed: past the switch date, OpenMeter's
+	// subscription still runs. Billing holds the account's invoices.
+	conditionReasonSwitchMissed = "InvoiceRunSwitchMissed"
 
 	// EventReasonSwitchScheduled: the subscription was canceled at the
 	// switch date.
@@ -88,9 +93,7 @@ func (r *BillingEntitlementReconciler) reconcileSwitched(
 	now := r.now()
 	day := date.Format(time.DateOnly)
 	if !now.Before(date) {
-		_, err := r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonInvoicedByBilling,
-			fmt.Sprintf("billing invoices the account from %s; OpenMeter only meters its usage", day))
-		return ctrl.Result{}, true, err
+		return r.afterSwitch(ctx, logger, be, customerKey, date)
 	}
 
 	schedule, err := r.OpenMeterClient.ScheduleContractStop(ctx, customerKey, date)
@@ -128,6 +131,58 @@ func (r *BillingEntitlementReconciler) reconcileSwitched(
 			day, schedule.Subscription.Id), subscriptionResyncAfter)
 		return res, true, err
 	}
+}
+
+// afterSwitch checks, once the switch date has passed, that OpenMeter's
+// subscription ended on it. Billing freezes the account's invoices only
+// once this reports InvoicedByBilling. A subscription still running past
+// the switch date (its cancel was never scheduled, say, while the
+// provider was down) invoices the account alongside billing: it's
+// canceled at the end of its current billing period, the soonest that
+// doesn't split a period, and the condition stays False so billing holds
+// its invoices until someone credits what OpenMeter billed after the
+// switch date.
+func (r *BillingEntitlementReconciler) afterSwitch(
+	ctx context.Context,
+	logger logr.Logger,
+	be *billingv1alpha1.BillingEntitlement,
+	customerKey openmeter.CustomerKey,
+	date time.Time,
+) (ctrl.Result, bool, error) {
+	day := date.Format(time.DateOnly)
+	subs, err := r.OpenMeterClient.ListSubscriptions(ctx, customerKey)
+	if err != nil && !errors.Is(err, openmeter.ErrCustomerNotFound) {
+		res, err := r.openMeterFailed(ctx, be, fmt.Errorf("list subscriptions after the switch date: %w", err))
+		return res, true, err
+	}
+	live := openmeter.LiveSubscription(subs)
+	if live == nil || (live.ActiveTo != nil && !live.ActiveTo.After(date)) {
+		_, err := r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonInvoicedByBilling,
+			fmt.Sprintf("billing invoices the account from %s; OpenMeter only meters its usage", day))
+		return ctrl.Result{}, true, err
+	}
+
+	// Asked for a stop far off, it reports when the current period ends;
+	// asked for that, it cancels there.
+	ends := "it couldn't be canceled"
+	schedule, err := r.OpenMeterClient.ScheduleContractStop(ctx, customerKey, date.AddDate(100, 0, 0))
+	if err == nil && schedule.NextCheck != nil {
+		end := *schedule.NextCheck
+		if schedule, err = r.OpenMeterClient.ScheduleContractStop(ctx, customerKey, end); err == nil && (schedule.Scheduled || schedule.AlreadyScheduled) {
+			ends = "it's canceled at the end of its current billing period, " + end.UTC().Format(time.RFC3339)
+			if schedule.Scheduled {
+				logger.Info("canceled a subscription still running past the switch date", "switchDate", day, "at", end)
+			}
+		}
+	}
+	if err != nil {
+		res, err := r.openMeterFailed(ctx, be, fmt.Errorf("cancel the subscription still running past the switch date: %w", err))
+		return res, true, err
+	}
+	res, err := r.syncWaiting(ctx, be, conditionReasonSwitchMissed, fmt.Errorf(
+		"OpenMeter's subscription %s still runs past the switch date %s, so OpenMeter invoices the account alongside billing, which holds its invoices; %s. Credit what OpenMeter billed after the switch date",
+		live.Id, day, ends), subscriptionResyncAfter)
+	return res, true, err
 }
 
 // chargeAfterSwitch reports whether a charge for account would be invoiced
