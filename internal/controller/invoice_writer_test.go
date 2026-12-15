@@ -71,7 +71,7 @@ var writerPeriod = om.Period{
 func strp(s string) *string { return &s }
 
 // writerInvoice is an OpenMeter invoice on the writer's app: a rack fee
-// and its usage, 10% off, and a custom charge staff added.
+// and its usage, 10% off, and a one-time fee.
 func writerInvoice(status string) om.Invoice {
 	var apps om.BillingProfileAppsOrReference
 	_ = apps.FromBillingProfileAppReferences(om.BillingProfileAppReferences{
@@ -90,11 +90,13 @@ func writerInvoice(status string) om.Invoice {
 			{Id: "01DETAILZERO", Name: "Rack power: tier 1", Period: writerPeriod, Quantity: strp("0"), PerUnitAmount: strp("0"), Totals: om.InvoiceTotals{Amount: "0"}},
 		},
 	}
-	charge := om.InvoiceLine{
-		Id: "01LINECHARGE", Name: "Remote hands", Status: om.InvoiceLineStatusValid, Period: writerPeriod,
-		Metadata: &om.Metadata{openmeter.ChargeMetadataKey: "org-a/remote-hands", openmeter.ChargeUIDMetadataKey: "charge-uid"},
-		Totals:   om.InvoiceTotals{Amount: "100"},
-		Children: &[]om.InvoiceDetailedLine{{Id: "01DETAILCHARGE", Totals: om.InvoiceTotals{Amount: "100"}}},
+	install := om.InvoiceLine{
+		Id: "01LINEINSTALL", Name: "Install", Status: om.InvoiceLineStatusValid, Period: writerPeriod,
+		Description: strp("ServicePricing install-v1 (compute.datumapis.com)"),
+		Totals:      om.InvoiceTotals{Amount: "100"},
+		Children: &[]om.InvoiceDetailedLine{
+			{Id: "01DETAILINSTALL", Name: "Install × 2", Period: writerPeriod, Quantity: strp("2"), PerUnitAmount: strp("50"), Totals: om.InvoiceTotals{Amount: "100"}},
+		},
 	}
 	return om.Invoice{
 		Id:            "01INVOICE",
@@ -102,7 +104,7 @@ func writerInvoice(status string) om.Invoice {
 		Status:        om.InvoiceStatus(strings.Split(status, ".")[0]),
 		StatusDetails: om.InvoiceStatusDetails{ExtendedStatus: status},
 		Workflow:      om.InvoiceWorkflowSettings{Apps: &apps},
-		Lines:         &[]om.InvoiceLine{rack, charge},
+		Lines:         &[]om.InvoiceLine{rack, install},
 		Totals:        om.InvoiceTotals{Amount: "430", DiscountsTotal: "33"},
 		UpdatedAt:     time.Now(),
 	}
@@ -126,15 +128,8 @@ func newWriterHarness(t *testing.T) *writerHarness {
 		t.Fatal(err)
 	}
 	account := &billingv1alpha1.BillingAccount{ObjectMeta: metav1.ObjectMeta{Name: "acme", Namespace: "org-a", UID: "account-uid"}}
-	charge := &billingv1alpha1.Charge{
-		ObjectMeta: metav1.ObjectMeta{Name: "remote-hands", Namespace: "org-a", UID: "charge-uid"},
-		Spec: billingv1alpha1.ChargeSpec{
-			BillingAccountRef: billingv1alpha1.BillingAccountRef{Name: "acme"},
-			Description:       "Remote hands, January", Quantity: "2", UnitAmount: "50.00", Note: "Ticket 42",
-		},
-	}
 	k8s := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(account, charge).
+		WithObjects(account).
 		WithStatusSubresource(&billingv1alpha1.BillingAccount{}, &stripev1alpha1.StripeInvoice{}).
 		Build()
 	omc := &fakeWriterOpenMeter{
@@ -144,7 +139,7 @@ func newWriterHarness(t *testing.T) *writerHarness {
 	rec := record.NewFakeRecorder(100)
 	r := &BillingAccountReconciler{
 		Client: k8s, OpenMeterClient: omc, Recorder: rec,
-		InvoiceWriter: &InvoiceWriter{AppName: "Datum invoice writer", CustomChargePricing: "custom-charge", appID: writerApp},
+		InvoiceWriter: &InvoiceWriter{AppName: "Datum invoice writer", appID: writerApp},
 	}
 	return &writerHarness{r: r, k8s: k8s, omc: omc, rec: rec, acc: account}
 }
@@ -207,9 +202,9 @@ func TestInvoiceWriter_WritesAnInvoiceThroughToPaid(t *testing.T) {
 		t.Fatalf("StripeInvoice spec = %+v", si.Spec)
 	}
 	if len(si.Spec.Lines) != 3 {
-		t.Fatalf("want the fee, the billed tier and the charge, got %+v", si.Spec.Lines)
+		t.Fatalf("want the fee, the billed tier and the install, got %+v", si.Spec.Lines)
 	}
-	fee, tier, charge := si.Spec.Lines[0], si.Spec.Lines[1], si.Spec.Lines[2]
+	fee, tier, install := si.Spec.Lines[0], si.Spec.Lines[1], si.Spec.Lines[2]
 	if fee.Key != "01DETAILFEE" || fee.ServicePricingRef.Name != "rack-v1" || fee.Quantity != "1" || fee.UnitAmount != "300" ||
 		fee.Amount != "300" || fee.DiscountPercent != "10" || fee.Tax == nil || fee.Tax.Code != "txcd_10000000" {
 		t.Errorf("fee line = %+v", fee)
@@ -220,9 +215,8 @@ func TestInvoiceWriter_WritesAnInvoiceThroughToPaid(t *testing.T) {
 	if !tier.Period.End.Time.Equal(time.Date(2027, 1, 31, 23, 59, 59, 0, time.UTC)) {
 		t.Errorf("period end = %v, want the last second of January", tier.Period.End)
 	}
-	if charge.Key != "01LINECHARGE" || charge.ServicePricingRef.Name != "custom-charge" || charge.Amount != "100.00" ||
-		charge.Note != "Ticket 42" || charge.Description != "Remote hands, January" {
-		t.Errorf("charge line = %+v", charge)
+	if install.Key != "01DETAILINSTALL" || install.ServicePricingRef.Name != "install-v1" || install.Amount != "100" || install.DiscountPercent != "" {
+		t.Errorf("install line = %+v", install)
 	}
 
 	// Not synced yet: OpenMeter waits.
@@ -549,10 +543,9 @@ func TestInvoiceWriterLines_FoldsContractCatchUps(t *testing.T) {
 	}
 	write := func(t *testing.T, lines ...om.InvoiceLine) []stripev1alpha1.StripeInvoiceLine {
 		t.Helper()
-		h := newWriterHarness(t)
-		out, _, held, err := h.r.invoiceWriterLines(context.Background(), om.Invoice{Id: "01INVOICE", Lines: &lines}, nil)
-		if err != nil || held != "" {
-			t.Fatalf("invoiceWriterLines: held %q, %v", held, err)
+		out, held := invoiceWriterLines(om.Invoice{Id: "01INVOICE", Lines: &lines}, nil)
+		if held != "" {
+			t.Fatalf("invoiceWriterLines: held %q", held)
 		}
 		return out
 	}
@@ -582,4 +575,19 @@ func TestInvoiceWriterLines_FoldsContractCatchUps(t *testing.T) {
 			t.Errorf("lines = %+v, want the catch-up as the fee", out)
 		}
 	})
+}
+
+// A line left from a charge can't be built now charges are gone. Its
+// invoice waits, saying so, rather than going out without it.
+func TestInvoiceWriterHoldsALeftoverChargeLine(t *testing.T) {
+	inv := writerInvoice(openmeter.InvoiceExtendedStatusDraftSyncing)
+	*inv.Lines = append(*inv.Lines, om.InvoiceLine{
+		Id: "01LINECHARGE", Name: "Remote hands", Status: om.InvoiceLineStatusValid, Period: writerPeriod,
+		Metadata: &om.Metadata{openmeter.ChargeMetadataKey: "org-a/remote-hands"},
+		Totals:   om.InvoiceTotals{Amount: "100"},
+	})
+	lines, held := invoiceWriterLines(inv, nil)
+	if lines != nil || held != "line 01LINECHARGE (Remote hands) is for charge org-a/remote-hands, and charges have been removed" {
+		t.Errorf("lines = %+v, held = %q", lines, held)
+	}
 }

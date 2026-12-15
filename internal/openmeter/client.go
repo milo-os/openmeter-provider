@@ -277,20 +277,9 @@ type Client interface {
 	// with its lines.
 	ListInvoicesIncludingDeleted(ctx context.Context, customerID CustomerID) ([]om.Invoice, error)
 
-	// Charges staff add (see charges.go).
-
-	// CreateChargeLine adds a billing Charge to the customer's gathering
-	// invoice as a pending line.
-	CreateChargeLine(ctx context.Context, customerID CustomerID, line ChargeLine) (ChargeLineRef, error)
-	// FindChargeLine finds the line for the charge with chargeUID on the
-	// customer's gathering invoice or a recent one, or returns nil.
-	FindChargeLine(ctx context.Context, customerID CustomerID, chargeUID string) (*ChargeLineRef, error)
 	// InvoiceChargeLinesNow invoices pending lines now, together on an
 	// invoice of their own.
 	InvoiceChargeLinesNow(ctx context.Context, customerID CustomerID, lineIDs ...string) error
-	// CurrentBillingPeriodEnd is when the customer's live subscription's
-	// current billing period ends; ok is false without one.
-	CurrentBillingPeriodEnd(ctx context.Context, customerKey CustomerKey) (end time.Time, ok bool, err error)
 
 	// Contract catch-up lines (see catchup.go).
 

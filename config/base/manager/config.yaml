@@ -20,5 +20,3 @@ openMeter:
 #   accountSelector:
 #     matchLabels:
 #       billing.miloapis.com/invoice-writer: "true"
-#   # The ServicePricing a charge staff add without a catalog item is billed under.
-#   customChargePricing: custom-charge

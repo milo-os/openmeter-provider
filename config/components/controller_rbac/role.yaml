@@ -40,7 +40,6 @@ rules:
   resources:
   - billingaccounts/status
   - billingentitlements/status
-  - charges/status
   - invoicerequests/status
   - invoices/status
   - offers/status
@@ -51,7 +50,6 @@ rules:
 - apiGroups:
   - billing.miloapis.com
   resources:
-  - chargedrafts
   - invoicerequests
   - paymentmethods
   - servicepricings
