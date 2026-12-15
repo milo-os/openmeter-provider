@@ -182,6 +182,18 @@ func (r *BillingEntitlementReconciler) afterSwitch(
 		return res, true, err
 	}
 
+	// Still running: OpenMeter has more to invoice, so a credit marked now
+	// can't cover it. The mark is taken off, and only one made after the
+	// subscription ends releases the account.
+	if credited {
+		base := be.DeepCopy()
+		delete(be.Annotations, InvoiceRunOverlapCreditedAnnotation)
+		if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
+			return ctrl.Result{}, true, fmt.Errorf("remove the overlap credited mark while the subscription still runs: %w", err)
+		}
+		logger.Info("removed an overlap credited mark set while the subscription still runs", "switchDate", day)
+	}
+
 	// Asked for a stop far off, it reports when the current period ends;
 	// asked for that, it cancels there.
 	ends := "it couldn't be canceled"
@@ -200,7 +212,7 @@ func (r *BillingEntitlementReconciler) afterSwitch(
 		return res, true, err
 	}
 	res, err := r.syncWaiting(ctx, be, conditionReasonSwitchMissed, fmt.Errorf(
-		"OpenMeter's subscription %s still runs past the switch date %s, so OpenMeter invoices the account alongside billing, which holds its invoices; %s. Credit what OpenMeter billed after the switch date",
+		"OpenMeter's subscription %s still runs past the switch date %s, so OpenMeter invoices the account alongside billing, which holds its invoices; %s. Once it has ended and sent its last invoice, this says what to credit",
 		live.Id, day, ends), subscriptionResyncAfter)
 	return res, true, err
 }

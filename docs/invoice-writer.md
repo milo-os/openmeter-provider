@@ -259,7 +259,9 @@ is billing's.
   OpenMeter has invoiced the months after the switch date that billing
   bills too, until staff credit what OpenMeter billed after it and
   annotate the entitlement `openmeter.miloapis.com/invoice-run-overlap-credited`
-  (any value, such as the credit note's number).
+  (any value, such as the credit note's number). Only a mark made after
+  the subscription has ended counts: one made while it still runs is taken
+  off, since OpenMeter's last invoice is still to come.
 - A charge that would be invoiced after the switch date isn't added to
   OpenMeter. It waits with reason `InvoicedByBilling`, for staff to add it
   to the account's upcoming invoice in billing.

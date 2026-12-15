@@ -169,6 +169,18 @@ func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
 		reconcileEntitlement(t, r, testBEName)
 
 		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
+		got, _ := getEntitlement(t, r, testBEName)
+		if _, ok := got.Annotations[InvoiceRunOverlapCreditedAnnotation]; ok {
+			t.Fatal("kept a credit mark set while the subscription still runs")
+		}
+
+		// It ends a month after the switch date, with its last invoice: the
+		// early mark is gone, so the account stays held.
+		ended := testSwitchDate.AddDate(0, 1, 0)
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusInactive, ActiveTo: &ended}}
+		r.Now = func() time.Time { return ended.Add(time.Hour) }
+		reconcileEntitlement(t, r, testBEName)
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
 	})
 
 	t.Run("after the switch date a subscription that ended on it is fine", func(t *testing.T) {
