@@ -230,6 +230,11 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		return r.cancelForDeletingAccount(ctx, &be, customerKey)
 	}
 
+	// An account billing invoices: canceled at its switch date, then left
+	// without a subscription (see invoice_run_switch.go).
+	if res, done, err := r.reconcileSwitched(ctx, logger, &be, customerKey); done {
+		return res, err
+	}
 	// A contract set to stop: canceled at the stop in its last month, then
 	// moved onto the Offer it stops to (see contract_stop.go).
 	if res, done, err := r.reconcileContractStop(ctx, logger, &be, &account, customerKey); done {
