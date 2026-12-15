@@ -173,16 +173,11 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 				invoiceRequests := &controller.InvoiceRequestReconciler{
 					OpenMeterClient: openMeterClient,
 				}
-				if invoiceWriter != nil {
-					invoiceRequests.CustomChargePricing = invoiceWriter.CustomChargePricing
-				}
 				if err = invoiceRequests.SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating InvoiceRequest controller: %w", err)
 				}
-				if err = (&controller.ChargeReconciler{
-					OpenMeterClient: openMeterClient,
-				}).SetupWithManager(mgr); err != nil {
-					return fmt.Errorf("creating Charge controller: %w", err)
+				if err = (&controller.ChargeReleaseReconciler{}).SetupWithManager(mgr); err != nil {
+					return fmt.Errorf("creating charge release controller: %w", err)
 				}
 				if err := controller.AddIndexers(ctx, mgr.GetFieldIndexer()); err != nil {
 					return fmt.Errorf("adding indexers: %w", err)
@@ -242,7 +237,7 @@ func newInvoiceWriter(cfg *config.InvoiceWriterConfig) (*controller.InvoiceWrite
 	if cfg == nil {
 		return nil, nil
 	}
-	w := &controller.InvoiceWriter{AppName: cfg.App(), CustomChargePricing: cfg.CustomChargePricing}
+	w := &controller.InvoiceWriter{AppName: cfg.App()}
 	if cfg.AccountSelector != nil {
 		selector, err := metav1.LabelSelectorAsSelector(cfg.AccountSelector)
 		if err != nil {

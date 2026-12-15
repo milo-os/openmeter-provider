@@ -4,8 +4,7 @@ OpenMeter works out each invoice: its lines, usage, discounts and periods.
 On its own, its Stripe app then writes the invoice to Stripe. For an
 account on the invoice writer, stripe-provider writes it instead, line by
 line, through a `StripeInvoice`. Each line is the pricing's own Stripe
-Product, has its own tax code, service period and discount, and staff
-charges carry their notes.
+Product, and has its own tax code, service period and discount.
 
 stripe-provider's side is in
 [`docs/architecture/invoicing.md`](https://github.com/milo-os/stripe-provider/blob/main/docs/architecture/invoicing.md).
@@ -28,9 +27,6 @@ invoiceWriter:
   accountSelector:
     matchLabels:
       billing.miloapis.com/invoice-writer: "true"
-  # The ServicePricing a charge staff add without a catalog item is billed
-  # under, and a charge draft's preview prices such a line under.
-  customChargePricing: custom-charge
   # appName: Datum invoice writer
 ```
 
@@ -56,9 +52,9 @@ invoiced moves with it. Invoices already cut, draft or issued, stay on the
 app they were cut with, and the writer leaves them alone.
 
 Once the account's customer is on the new profile, the provider sets the
-account's `InvoiceWriterReady` condition to True. billing only accepts
-charges from staff on accounts where it is. An account moved back gets
-`InvoiceWriterReady=False`.
+account's `InvoiceWriterReady` condition to True. billing only takes
+separate invoices from staff for accounts where it is. An account moved back
+gets `InvoiceWriterReady=False`.
 
 ### Accounts That Can't Pay
 
@@ -90,9 +86,7 @@ and migrations still go through, as they did under the Stripe app.
 With both hooks on, an OpenMeter invoice stops twice on its way to being
 issued. The provider lists a covered account's invoices in either stop on
 every reconcile. That is every minute while one is waiting, and again
-whenever stripe-provider updates one of the account's `StripeInvoice`s or
-one of its charges goes on an invoice now, so a charge's invoice is picked
-up as soon as OpenMeter makes it.
+whenever stripe-provider updates one of the account's `StripeInvoice`s.
 
 | OpenMeter | The provider | stripe-provider |
 |---|---|---|
@@ -122,18 +116,9 @@ per billed tier of usage.
 | `tax.code` | The detailed line's Stripe tax code, else its line's |
 | `discountPercent` | The rate card's percentage discount. OpenMeter records it on each detailed line as an amount discount with reason `ratecard_percentage`. A maximum-spend discount, or two different percentages on one line, holds the invoice. |
 
-A charge staff added becomes one line from its `Charge`, as billing's
-[staff charges design](https://github.com/milo-os/billing/blob/main/docs/enhancements/staff-charges.md#from-charge-to-stripe-line)
-describes:
-- its description, quantity, unit price, tax, discount and note;
-- its pricing, or `customChargePricing` for a charge with no catalog item;
-- its namespace/name, UID and who added it, and its `pricingUnit` as
-  `datum_pricing_unit` when set, in the line's metadata. None of these is
-  printed.
-
-The line's amount is the charge's quantity × unit price, rounded to the
-cent half away from zero, as billing rounds it. A unit price can have up to
-12 decimal places: 192 × 26.480729 bills 5084.30.
+Lines staff add go on the invoices billing builds, not on OpenMeter's. A
+line left over from a `Charge` (`datum_charge`), which billing has removed,
+can't be built and holds its invoice.
 
 A contract the account moved onto after it started has a catch-up line per
 recurring fee (`datum_contract_catch_up`): the days from the contract's start
@@ -146,35 +131,9 @@ so the catch-up is due, and invoiced, with the fee's first period:
   line for the fee from the contract's start, 1 × the two amounts together.
 - Otherwise the catch-up is a line of its own under the fee's pricing, its
   amount before the fee's discount (`datum_amount_before_discount`) with the
-  discount (`datum_discount_percent`) put back, as for a charge. Folding a
+  discount (`datum_discount_percent`) put back. Folding a
   discounted line could round its discount a cent away from OpenMeter's
   total, which holds the invoice.
-
-### Due Date
-
-A charge invoiced now can set `spec.daysUntilDue`, its own due date in
-place of the account's payment-terms net days. When charges on a real
-invoice (`purpose: Invoice`, never a preview) set it, the provider puts it
-on the `StripeInvoice` as `spec.daysUntilDue`, and stripe-provider gives
-the sent invoice that many days to pay. With none set it's left out, and
-the account's net days apply.
-
-Every line on the invoice has to agree. Billing has the charges invoiced
-together give the same days, and only lets a charge invoiced now, on an
-invoice of its own, set them. If the lines still disagree (two charges with
-different days, or a charge with its own days beside lines due by the
-account's payment terms), the provider doesn't pick one: choosing either
-would ask the customer to pay some lines earlier, or later, than staff set.
-The invoice is held, unwritten or unfinalized, with an event naming each
-line's due date, until the charges are corrected.
-
-The days are written with the lines, before the invoice is marked to
-finalize. A change to them afterwards holds the invoice, as a change to
-its lines does.
-
-Before telling OpenMeter the draft is written, the provider checks Stripe's
-subtotal less discounts against OpenMeter's amount less discounts. Tax
-isn't compared: Custom Invoicing works out none, and Stripe Tax does.
 
 ## Payment
 
@@ -204,15 +163,11 @@ When the provider can't write an invoice, or won't move it on, it emits an
 `InvoiceWriterHeld` Warning event on the account saying why. It emits one
 again only if the reason changes. Causes:
 - a line whose rate card doesn't name its pricing;
-- a charge that no longer exists;
-- a charge with no catalog item, and no `customChargePricing` set;
+- a line left over from a charge, which billing has removed;
 - a discount Stripe can't express;
 - Stripe's total differing from OpenMeter's;
 - more than 250 lines;
-- lines, or its charges' due days, changed after the invoice was marked to
-  finalize;
-- a `StripeInvoice` CRD from before `spec.daysUntilDue`, which drops a
-  charge's due days: stripe-provider has to be updated first.
+- lines changed after the invoice was marked to finalize.
 
 Events expire, so each account also has two gauges to alert on, set on
 every reconcile:
@@ -262,9 +217,6 @@ is billing's.
   (any value, such as the credit note's number). Only a mark made after
   the subscription has ended counts: one made while it still runs is taken
   off, since OpenMeter's last invoice is still to come.
-- A charge that would be invoiced after the switch date isn't added to
-  OpenMeter. It waits with reason `InvoicedByBilling`, for staff to add it
-  to the account's upcoming invoice in billing.
 - If the subscription's billing period doesn't end on the switch date, it
   isn't canceled, and the condition is False with
   `InvoiceRunSwitchNotBillingDay`: OpenMeter would keep invoicing the

@@ -90,10 +90,11 @@ type InvoiceWriterConfig struct {
 	// in OpenMeter, and finds it by. Defaults to "Datum invoice writer".
 	AppName string `json:"appName,omitempty"`
 
-	// CustomChargePricing names the ServicePricing, in milo-system, that a
-	// charge staff add without a catalog item is invoiced under. Its
-	// Product is the one Stripe reports such charges against. Unset, those
-	// charges' invoices wait.
+	// CustomChargePricing isn't used any more: it priced charges staff added
+	// without a catalog item, and charges have been removed. It's still
+	// accepted, so a configuration that sets it keeps loading.
+	//
+	// Deprecated: remove it from the configuration.
 	CustomChargePricing string `json:"customChargePricing,omitempty"`
 }
 

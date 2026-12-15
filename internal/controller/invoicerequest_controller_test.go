@@ -309,41 +309,6 @@ func TestInvoiceRequest_PreviewAfterTheStart(t *testing.T) {
 		}
 	})
 
-	t.Run("held charges join the charges for later periods", func(t *testing.T) {
-		omc := &fakeInvoicingClient{upcoming: []om.InvoiceLine{
-			flatLine("Dedicated server", "900", time.Date(2026, time.December, 2, 0, 0, 0, 0, time.UTC), time.Date(2027, time.January, 2, 0, 0, 0, 0, time.UTC)),
-		}}
-		charge := func(name string, onInvoice metav1.ConditionStatus, timing billingv1alpha1.ChargeInvoiceTiming) *billingv1alpha1.Charge {
-			c := chargeObj()
-			c.Name, c.Spec.Invoice = name, timing
-			c.Status.Phase = billingv1alpha1.ChargePhaseScheduled
-			c.Status.Conditions = []metav1.Condition{{Type: billingv1alpha1.ChargeConditionOnInvoice, Status: onInvoice, Reason: "Test",
-				LastTransitionTime: metav1.NewTime(invoiceRequestNow)}}
-			return c
-		}
-		r := newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), started,
-			charge("held", metav1.ConditionFalse, billingv1alpha1.ChargeInvoiceNext),
-			// Already on OpenMeter's invoice, so in its upcoming charges.
-			charge("added", metav1.ConditionTrue, billingv1alpha1.ChargeInvoiceNext),
-			charge("now", metav1.ConditionFalse, billingv1alpha1.ChargeInvoiceNow),
-			invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
-
-		ir, err := reconcileInvoiceRequest(r)
-		if err != nil {
-			t.Fatalf("Reconcile: %v", err)
-		}
-		assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
-		if ir.Status.Total != "1350.00" || len(ir.Status.Lines) != 2 {
-			t.Fatalf("status = %+v, want next month's fee and the held charge", ir.Status)
-		}
-		l := ir.Status.Lines[1]
-		if l.Description != "Cross-connect install" || l.Amount != "450.00" || l.Period == nil ||
-			!l.Period.Start.Time.Equal(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)) ||
-			!l.Period.End.Time.Equal(time.Date(2026, 12, 15, 23, 59, 59, 0, time.UTC)) {
-			t.Errorf("held charge line = %+v", l)
-		}
-	})
-
 	t.Run("nothing waiting, or no contract", func(t *testing.T) {
 		omc := &fakeInvoicingClient{}
 		r := newInvoiceRequestReconciler(t, omc, usdAccount(), invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
@@ -423,89 +388,22 @@ func usageOnlyOffer() *billingv1alpha1.Offer {
 	return offer
 }
 
-// heldCharge is a next-invoice charge the Charge controller is holding for
-// the invoice at invoiceAt.
-func heldCharge(name string, invoiceAt time.Time) *billingv1alpha1.Charge {
-	c := chargeObj()
-	c.Name = name
-	c.Status.Phase = billingv1alpha1.ChargePhaseScheduled
-	at := metav1.NewTime(invoiceAt)
-	c.Status.InvoiceAt = &at
-	return c
-}
-
-// Charges held for an invoice on the day a contract starts are previewed
-// with its first invoice; ones due another day are counted, not shown.
-func TestInvoiceRequest_PreviewBeforeTheContractStartsShowsHeldCharges(t *testing.T) {
-	otherDay := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
-	preview := func(t *testing.T, objs ...client.Object) (*billingv1alpha1.InvoiceRequest, string) {
-		t.Helper()
-		omc := &fakeInvoicingClient{}
-		objs = append(objs, usdAccount(), contractEntitlementFor(contractStart), installPricing(),
-			invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
-		ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, objs...))
-		if err != nil {
-			t.Fatalf("Reconcile: %v", err)
-		}
-		c := assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
-		if omc.calls != 0 {
-			t.Errorf("called OpenMeter %d times before anything is subscribed", omc.calls)
-		}
-		return ir, c.Message
+// A contract billed only by usage has nothing to preview before it starts.
+func TestInvoiceRequest_PreviewBeforeAUsageOnlyContractStarts(t *testing.T) {
+	omc := &fakeInvoicingClient{}
+	ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, usageOnlyOffer(), usdAccount(),
+		contractEntitlementFor(contractStart), invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview)))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
 	}
-	assertChargeLine := func(t *testing.T, l billingv1alpha1.InvoiceRequestLine) {
-		t.Helper()
-		if l.Description != "Cross-connect install" || l.Amount != "450.00" || l.Quantity != "2" || l.UnitAmount != "250" ||
-			l.Period == nil || !l.Period.Start.Time.Equal(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)) ||
-			!l.Period.End.Time.Equal(time.Date(2026, 12, 15, 23, 59, 59, 0, time.UTC)) {
-			t.Errorf("held charge line = %+v", l)
-		}
+	c := assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
+	if omc.calls != 0 {
+		t.Errorf("called OpenMeter %d times before anything is subscribed", omc.calls)
 	}
-
-	t.Run("flat fees and a held charge", func(t *testing.T) {
-		ir, msg := preview(t, contractOffer(), heldCharge("held", contractStart), heldCharge("later", otherDay))
-		if ir.Status.Total != "2850.00" || len(ir.Status.Lines) != 3 {
-			t.Fatalf("status = %+v, want the two fees and the charge, 2850.00", ir.Status)
-		}
-		assertChargeLine(t, ir.Status.Lines[2])
-		if want := "The first invoice, sent when the contract starts on 2026-11-18, with 1 charge added to the account that is invoiced the same day. " +
-			"1 added charge due on another day is on a different invoice and not shown. " +
-			"Tax isn't included: stripe-provider isn't installed"; msg != want {
-			t.Errorf("message = %q", msg)
-		}
-	})
-
-	t.Run("a usage-only contract and a held charge", func(t *testing.T) {
-		ir, msg := preview(t, usageOnlyOffer(), heldCharge("held", contractStart))
-		if ir.Status.Total != "450.00" || ir.Status.CurrencyCode != "USD" || len(ir.Status.Lines) != 1 {
-			t.Fatalf("status = %+v, want the charge alone, 450.00", ir.Status)
-		}
-		assertChargeLine(t, ir.Status.Lines[0])
-		if want := `Offer "acme-bare-metal" has no one-time or recurring charges of its own; ` +
-			"1 charge added to the account is invoiced when the contract starts on 2026-11-18. " +
-			"Tax isn't included: stripe-provider isn't installed"; msg != want {
-			t.Errorf("message = %q", msg)
-		}
-	})
-
-	t.Run("a usage-only contract with nothing", func(t *testing.T) {
-		ir, msg := preview(t, usageOnlyOffer())
-		if ir.Status.Total != "0" || len(ir.Status.Lines) != 0 || ir.Status.CurrencyCode != "USD" {
-			t.Errorf("status = %+v, want an empty preview", ir.Status)
-		}
-		if msg != `Offer "acme-bare-metal" has no one-time or recurring charges to invoice when the contract starts on 2026-11-18` {
-			t.Errorf("message = %q", msg)
-		}
-	})
-
-	t.Run("a usage-only contract and a charge due another day", func(t *testing.T) {
-		ir, msg := preview(t, usageOnlyOffer(), heldCharge("later", otherDay))
-		if ir.Status.Total != "0" || len(ir.Status.Lines) != 0 {
-			t.Errorf("status = %+v, want an empty preview", ir.Status)
-		}
-		if msg != `Offer "acme-bare-metal" has no one-time or recurring charges to invoice when the contract starts on 2026-11-18. `+
-			"1 added charge due on another day is on a different invoice and not shown" {
-			t.Errorf("message = %q", msg)
-		}
-	})
+	if ir.Status.Total != "0" || len(ir.Status.Lines) != 0 || ir.Status.CurrencyCode != "USD" {
+		t.Errorf("status = %+v, want an empty preview", ir.Status)
+	}
+	if c.Message != `Offer "acme-bare-metal" has no one-time or recurring charges to invoice when the contract starts on 2026-11-18` {
+		t.Errorf("message = %q", c.Message)
+	}
 }

@@ -229,28 +229,3 @@ func ranPastSwitch(subs []om.Subscription, date time.Time) *om.Subscription {
 	}
 	return nil
 }
-
-// chargeAfterSwitch reports whether a charge for account would be invoiced
-// after its switch date, so not by OpenMeter: its last invoice for the
-// account is on the switch date, and billing invoices the account from it.
-// A charge due on the switch date goes on OpenMeter's last invoice.
-func chargeAfterSwitch(ctx context.Context, c client.Reader, account *billingv1alpha1.BillingAccount, invoiceAt time.Time) (time.Time, bool, error) {
-	var list billingv1alpha1.BillingEntitlementList
-	if err := c.List(ctx, &list, client.InNamespace(account.Namespace)); err != nil {
-		return time.Time{}, false, fmt.Errorf("list billing entitlements: %w", err)
-	}
-	for i := range list.Items {
-		be := &list.Items[i]
-		if be.Spec.BillingAccountRef.Name != account.Name {
-			continue
-		}
-		date, switched, err := switchDate(be)
-		if err != nil {
-			return time.Time{}, false, err
-		}
-		if switched && invoiceAt.After(date) {
-			return date, true, nil
-		}
-	}
-	return time.Time{}, false, nil
-}
