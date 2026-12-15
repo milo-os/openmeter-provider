@@ -83,10 +83,12 @@ func (r *BillingAccountReconciler) reconcileStripeInvoices(
 	stripeOnly map[string]*billingv1alpha1.Invoice,
 ) []error {
 	createdByOpenMeter := openMeterCreated(invoices)
+	var errs []error
 	writtenForBilling, err := r.billingWrittenStripeInvoices(ctx, account.Namespace)
 	if err != nil {
-		// Without it, a billing invoice would be projected a second time.
-		return []error{err}
+		// Without it a billing invoice could be projected a second time, so
+		// nothing new is projected this pass; names are still written.
+		errs = append(errs, err)
 	}
 
 	// Oldest first, as for OpenMeter's invoices.
@@ -98,12 +100,11 @@ func (r *BillingAccountReconciler) reconcileStripeInvoices(
 		return sorted[i].ID < sorted[j].ID
 	})
 
-	var errs []error
 	listed := make(map[string]bool, len(sorted))
 	for i := range sorted {
 		inv := &sorted[i]
 		listed[inv.ID] = true
-		if createdByOpenMeter(inv) || writtenForBilling[inv.ID] {
+		if createdByOpenMeter(inv) || writtenForBilling[inv.ID] || (writtenForBilling == nil && stripeOnly[inv.ID] == nil) {
 			continue
 		}
 		if _, ok := stripeInvoicePhase(inv, time.Now()); !ok {
@@ -143,6 +144,10 @@ const stripeInvoiceSourceBilling stripev1alpha1.StripeInvoiceSourceSystem = "Bil
 func (r *BillingAccountReconciler) billingWrittenStripeInvoices(ctx context.Context, namespace string) (map[string]bool, error) {
 	var list stripev1alpha1.StripeInvoiceList
 	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		if apimeta.IsNoMatchError(err) {
+			// stripe-provider isn't installed, so it wrote nothing.
+			return map[string]bool{}, nil
+		}
 		return nil, fmt.Errorf("list StripeInvoices: %w", err)
 	}
 	out := map[string]bool{}

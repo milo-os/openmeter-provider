@@ -12,7 +12,9 @@ import (
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 
@@ -270,6 +272,56 @@ func TestReconcileInvoices_SkipsBillingsInvoices(t *testing.T) {
 	got := miloInvoicesByStripeID(t, k8s)
 	if _, ok := got["in_billing_revision"]; !ok || len(got) != 1 {
 		t.Errorf("Invoices for Stripe invoices %v, want only the revision", keysOf(got))
+	}
+}
+
+// listStripeInvoicesFails makes listing StripeInvoices fail with err.
+func listStripeInvoicesFails(r *BillingAccountReconciler, err error) {
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*stripev1alpha1.StripeInvoiceList); ok {
+				return err
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+}
+
+func TestReconcileInvoices_WithoutStripeProvider(t *testing.T) {
+	// Without stripe-provider there's no StripeInvoice kind, so nothing was
+	// written for billing: staff's Stripe invoice is projected and named.
+	staffs := stripeInvoice("in_staff", stripe.InvoiceStatusOpen, 5000)
+	r, k8s, account, fake := newStripeInvoiceSyncReconciler(t, nil, []stripe.Invoice{staffs})
+	listStripeInvoicesFails(r, &apimeta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "stripe.billing.miloapis.com", Kind: "StripeInvoice"}})
+	syncInvoices(t, r, account, 1)
+
+	got := miloInvoicesByStripeID(t, k8s)
+	if _, ok := got["in_staff"]; !ok {
+		t.Fatalf("Invoices for Stripe invoices %v, want in_staff", keysOf(got))
+	}
+	if fake.metadata["in_staff"][StripeMetadataMiloInvoice] != got["in_staff"].Name {
+		t.Errorf("Stripe invoice metadata = %v, want it to name its Invoice", fake.metadata["in_staff"])
+	}
+}
+
+func TestReconcileInvoices_StripeInvoicesUnreadable(t *testing.T) {
+	// Listing StripeInvoices fails: nothing new is projected, since it
+	// might be billing's, but what's already projected is kept up to date
+	// and named.
+	projectedInStripe := stripeInvoice("in_projected", stripe.InvoiceStatusPaid, 5000)
+	unknown := stripeInvoice("in_unknown", stripe.InvoiceStatusOpen, 7000)
+	r, k8s, account, fake := newStripeInvoiceSyncReconciler(t, nil, []stripe.Invoice{projectedInStripe})
+	syncInvoices(t, r, account, 1)
+	name := miloInvoicesByStripeID(t, k8s)["in_projected"].Name
+
+	fake.customers[testStripeCustomer] = []stripe.Invoice{projectedInStripe, unknown}
+	listStripeInvoicesFails(r, errors.New("etcd is having a moment"))
+	if err := r.reconcileInvoices(context.Background(), account, "cust"); err == nil || !strings.Contains(err.Error(), "list StripeInvoices") {
+		t.Errorf("err = %v, want the list failure", err)
+	}
+	got := miloInvoicesByStripeID(t, k8s)
+	if _, ok := got["in_unknown"]; ok || got["in_projected"].Name != name {
+		t.Errorf("Invoices for Stripe invoices %v, want only in_projected", keysOf(got))
 	}
 }
 
