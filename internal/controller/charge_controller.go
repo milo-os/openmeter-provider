@@ -37,12 +37,15 @@ const (
 
 	// Reasons on a Charge's Ready condition, and its events.
 	ChargeReasonWaitingForInvoiceWriter = "WaitingForInvoiceWriter"
-	ChargeReasonWaitingForCustomer      = "WaitingForCustomer"
-	ChargeReasonWaitingForAmounts       = "WaitingForAmounts"
-	ChargeReasonWaitingForInvoiceGroup  = "WaitingForInvoiceGroup"
-	ChargeReasonScheduled               = "Scheduled"
-	ChargeReasonInvoiced                = "Invoiced"
-	ChargeReasonRefused                 = "Refused"
+	// ChargeReasonInvoicedByBilling: the charge would be invoiced after the
+	// account's switch date, when billing invoices it rather than OpenMeter.
+	ChargeReasonInvoicedByBilling      = "InvoicedByBilling"
+	ChargeReasonWaitingForCustomer     = "WaitingForCustomer"
+	ChargeReasonWaitingForAmounts      = "WaitingForAmounts"
+	ChargeReasonWaitingForInvoiceGroup = "WaitingForInvoiceGroup"
+	ChargeReasonScheduled              = "Scheduled"
+	ChargeReasonInvoiced               = "Invoiced"
+	ChargeReasonRefused                = "Refused"
 	// Reasons on a Charge's OnInvoice condition.
 	ChargeReasonHeld                 = "Held"
 	ChargeReasonAdding               = "Adding"
@@ -161,6 +164,15 @@ func (r *ChargeReconciler) reconcile(ctx context.Context, req reconcile.Request)
 		invoiceAt, err := r.invoiceAt(ctx, &charge, account, customerKey)
 		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if date, after, err := chargeAfterSwitch(ctx, r, account, invoiceAt); err != nil {
+			return ctrl.Result{}, err
+		} else if after {
+			// OpenMeter's last invoice for the account is on its switch date,
+			// before this would be invoiced: billing invoices it from then.
+			return ctrl.Result{}, r.setPending(ctx, &charge, ChargeReasonInvoicedByBilling, fmt.Sprintf(
+				"Billing invoices the account from %s, so OpenMeter won't invoice this charge: add it as a line on the account's upcoming invoice instead",
+				date.Format(time.DateOnly)))
 		}
 		now := r.now()
 		if charge.Spec.Invoice != billingv1alpha1.ChargeInvoiceNow {

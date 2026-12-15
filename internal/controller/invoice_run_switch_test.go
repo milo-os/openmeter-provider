@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package controller
+
+import (
+	"testing"
+	"time"
+
+	om "github.com/openmeterio/openmeter/api/client/go"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	"go.miloapis.com/openmeter-provider/internal/openmeter"
+)
+
+var testSwitchDate = time.Date(2027, time.January, 15, 0, 0, 0, 0, time.UTC)
+
+// switchedEntitlement is on test-offer, switched to billing from 15
+// January 2027.
+func switchedEntitlement() *billingv1alpha1.BillingEntitlement {
+	be := testEntitlement(testBEName, "test-offer")
+	be.Annotations = map[string]string{InvoiceRunSwitchDateAnnotation: "2027-01-15"}
+	return be
+}
+
+func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
+	t.Run("before the switch date it cancels there and changes nothing else", func(t *testing.T) {
+		r, omc, rec := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		now := testSwitchDate.AddDate(0, 0, -5)
+		r.Now = func() time.Time { return now }
+		omc.schedule = openmeter.ContractStopSchedule{Scheduled: true, Subscription: &om.Subscription{Id: "sub-1"}}
+
+		res := reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.scheduled) != 1 || !omc.scheduled[0].Equal(testSwitchDate) {
+			t.Fatalf("scheduled = %v, want the switch date", omc.scheduled)
+		}
+		if len(omc.ensureCalls) != 0 || len(omc.endCalls) != 0 {
+			t.Errorf("calls = %v, want nothing but the cancel", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonSwitchScheduled)
+		if !hasEvent(stopEvents(rec), EventReasonSwitchScheduled) {
+			t.Error("no InvoiceRunSwitchScheduled event")
+		}
+		if want := untilJustAfter(testSwitchDate, now); res.RequeueAfter != want {
+			t.Errorf("RequeueAfter = %s, want just after the switch date (%s)", res.RequeueAfter, want)
+		}
+	})
+
+	t.Run("a contract set to stop is left to billing", func(t *testing.T) {
+		be := stoppingEntitlement()
+		be.Annotations[InvoiceRunSwitchDateAnnotation] = "2027-01-15"
+		r, omc, _ := newStopReconciler(t, be, payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 0, -5) }
+		omc.schedule = openmeter.ContractStopSchedule{AlreadyScheduled: true, Subscription: &om.Subscription{Id: "sub-1"}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.scheduled) != 1 || !omc.scheduled[0].Equal(testSwitchDate) {
+			t.Fatalf("scheduled = %v, want only the switch date, not the contract's stop", omc.scheduled)
+		}
+		got, _ := getEntitlement(t, r, testBEName)
+		if _, ok := got.Annotations[ContractStopAtAnnotation]; ok {
+			t.Errorf("annotations = %v, want no contract stop recorded", got.Annotations)
+		}
+	})
+
+	t.Run("a period ending before the switch date waits for the one ending there", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		now := testSwitchDate.AddDate(0, 0, -40)
+		r.Now = func() time.Time { return now }
+		next := testSwitchDate.AddDate(0, -1, 0)
+		omc.schedule = openmeter.ContractStopSchedule{Subscription: &om.Subscription{Id: "sub-1"}, NextCheck: &next}
+
+		res := reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.ensureCalls) != 0 {
+			t.Errorf("calls = %v, want the subscription left alone", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonSwitchWaiting)
+		if want := untilJustAfter(next, now); res.RequeueAfter != want {
+			t.Errorf("RequeueAfter = %s, want just after the period ends (%s)", res.RequeueAfter, want)
+		}
+	})
+
+	t.Run("a billing period that doesn't end on the switch date is reported", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 0, -5) }
+		omc.schedule = openmeter.ContractStopSchedule{Subscription: &om.Subscription{Id: "sub-1"}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.ensureCalls) != 0 {
+			t.Errorf("calls = %v, want the subscription left alone", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchNotBillingDay)
+	})
+
+	t.Run("after the switch date it never subscribes again", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.Add(time.Hour) }
+
+		res := reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.calls) != 0 {
+			t.Errorf("calls = %v, want none", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
+		if res.RequeueAfter != 0 {
+			t.Errorf("RequeueAfter = %s, want nothing to come back for", res.RequeueAfter)
+		}
+	})
+
+	t.Run("an unreadable switch date leaves the subscription alone", func(t *testing.T) {
+		be := switchedEntitlement()
+		be.Annotations[InvoiceRunSwitchDateAnnotation] = "15 January"
+		r, omc, _ := newStopReconciler(t, be, payingAccount())
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.calls) != 0 {
+			t.Errorf("calls = %v, want none", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchNotBillingDay)
+	})
+}
+
+// switchedChargeEntitlement switches the charge's account to billing from
+// date.
+func switchedChargeEntitlement(date string) *billingv1alpha1.BillingEntitlement {
+	be := testEntitlement("charge-entitlement", "test-offer")
+	be.Namespace = testNamespace
+	be.Spec.BillingAccountRef = billingv1alpha1.BillingAccountRef{Name: chargeAccount(true).Name}
+	be.Annotations = map[string]string{InvoiceRunSwitchDateAnnotation: date}
+	return be
+}
+
+func TestChargeOnTheSwitchDateGoesOnOpenMetersLastInvoice(t *testing.T) {
+	// The subscription's last period ends on the switch date, within the
+	// charge hold.
+	periodEnd := time.Date(2026, time.November, 23, 0, 0, 0, 0, time.UTC)
+	omc := &fakeChargeClient{periodEnd: &periodEnd}
+	r := newChargeReconciler(t, omc, chargeAccount(true), chargeObj(),
+		switchedChargeEntitlement("2026-11-23"))
+	reconcileCharge(t, r)
+	if len(omc.created) != 1 {
+		t.Fatalf("created %d lines, want the charge on OpenMeter's last invoice", len(omc.created))
+	}
+}
+
+func TestChargeAfterTheSwitchDateIsLeftToBilling(t *testing.T) {
+	// The subscription ended on the switch date, so the charge would go on
+	// the next billing day's invoice, which OpenMeter doesn't send.
+	omc := &fakeChargeClient{}
+	r := newChargeReconciler(t, omc, chargeAccount(true), chargeObj(),
+		switchedChargeEntitlement(chargeNow.AddDate(0, 0, -7).Format(time.DateOnly)))
+	got, _ := reconcileCharge(t, r)
+	if len(omc.created) != 0 {
+		t.Fatalf("created %d lines for an account billing invoices", len(omc.created))
+	}
+	if got.Status.Phase != billingv1alpha1.ChargePhasePending || chargeReadyReason(got) != ChargeReasonInvoicedByBilling {
+		t.Fatalf("status = %s %s, want Pending, InvoicedByBilling", got.Status.Phase, chargeReadyReason(got))
+	}
+}

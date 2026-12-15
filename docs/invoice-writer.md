@@ -235,6 +235,31 @@ for 2 minutes, so the kubelet restarts it. The leader's Lease is on the
 local cluster, so a replica that has lost Milo would otherwise stay leader
 and write nothing.
 
+## Accounts Billing Invoices
+
+Billing is taking over building invoices from OpenMeter. When it switches
+an account, it records the account's switch date on its
+`BillingEntitlement` (`billing.miloapis.com/invoice-run-switch-date`): the
+account's next OpenMeter billing day. Before it is OpenMeter's, and from it
+is billing's.
+
+- From the moment the account switches, its subscription stops changing,
+  except to cancel it at the switch date, as for a contract's stop. Offer
+  changes, migrations and contract stops no longer reach OpenMeter.
+- OpenMeter's last invoice, on the switch date, bills the month in arrears
+  and nothing in advance, and is written by the invoice writer as usual.
+  Nothing OpenMeter billed in advance is credited.
+- After the switch date the account has no subscription and never gets one
+  again. OpenMeter only meters its usage. The entitlement's
+  `OpenMeterSubscriptionSynced` condition says `InvoicedByBilling`.
+- A charge that would be invoiced after the switch date isn't added to
+  OpenMeter. It waits with reason `InvoicedByBilling`, for staff to add it
+  to the account's upcoming invoice in billing.
+- If the subscription's billing period doesn't end on the switch date, it
+  isn't canceled, and the condition is False with
+  `InvoiceRunSwitchNotBillingDay`: OpenMeter would keep invoicing the
+  account alongside billing until someone looks.
+
 ## What Stays the Same
 
 - The `Invoice` projection still matches each OpenMeter invoice to its
