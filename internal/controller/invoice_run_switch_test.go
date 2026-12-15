@@ -129,6 +129,48 @@ func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
 		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
 	})
 
+	t.Run("a subscription that ran past the switch date and ended keeps the account held", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 1, 1) }
+		// Canceled late, at the end of the period after the switch date.
+		ended := testSwitchDate.AddDate(0, 1, 0)
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusInactive, ActiveTo: &ended}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.scheduled) != 0 {
+			t.Errorf("scheduled = %v, want nothing: it has ended", omc.scheduled)
+		}
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
+	})
+
+	t.Run("once staff credit the overlap, the account is released", func(t *testing.T) {
+		be := switchedEntitlement()
+		be.Annotations[InvoiceRunOverlapCreditedAnnotation] = "credit note CN-1"
+		r, omc, _ := newStopReconciler(t, be, payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 1, 1) }
+		ended := testSwitchDate.AddDate(0, 1, 0)
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusInactive, ActiveTo: &ended}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
+	})
+
+	t.Run("a credit marked while the subscription still runs doesn't release it", func(t *testing.T) {
+		be := switchedEntitlement()
+		be.Annotations[InvoiceRunOverlapCreditedAnnotation] = "too early"
+		r, omc, _ := newStopReconciler(t, be, payingAccount())
+		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 0, 3) }
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusActive}}
+		periodEnd := testSwitchDate.AddDate(0, 1, 0)
+		omc.schedule = openmeter.ContractStopSchedule{Subscription: &omc.subs[0], NextCheck: &periodEnd}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
+	})
+
 	t.Run("after the switch date a subscription that ended on it is fine", func(t *testing.T) {
 		r, omc, _ := newStopReconciler(t, switchedEntitlement(), payingAccount())
 		r.Now = func() time.Time { return testSwitchDate.Add(time.Minute) }

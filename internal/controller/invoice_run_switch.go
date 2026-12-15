@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	om "github.com/openmeterio/openmeter/api/client/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,6 +53,12 @@ const (
 	// conditionReasonSwitchMissed: past the switch date, OpenMeter's
 	// subscription still runs. Billing holds the account's invoices.
 	conditionReasonSwitchMissed = "InvoiceRunSwitchMissed"
+
+	// InvoiceRunOverlapCreditedAnnotation is set on a BillingEntitlement by
+	// staff once they've credited what OpenMeter billed after a switch date
+	// its subscription ran past. Until then the account's invoices stay
+	// held (InvoiceRunSwitchMissed).
+	InvoiceRunOverlapCreditedAnnotation = "openmeter.miloapis.com/invoice-run-overlap-credited"
 
 	// EventReasonSwitchScheduled: the subscription was canceled at the
 	// switch date.
@@ -155,11 +162,24 @@ func (r *BillingEntitlementReconciler) afterSwitch(
 		res, err := r.openMeterFailed(ctx, be, fmt.Errorf("list subscriptions after the switch date: %w", err))
 		return res, true, err
 	}
+	overlap := ranPastSwitch(subs, date)
 	live := openmeter.LiveSubscription(subs)
-	if live == nil || (live.ActiveTo != nil && !live.ActiveTo.After(date)) {
+	if live != nil && live.ActiveTo != nil && !live.ActiveTo.After(date) {
+		live = nil
+	}
+	_, credited := be.Annotations[InvoiceRunOverlapCreditedAnnotation]
+	switch {
+	case overlap == nil || (live == nil && credited):
 		_, err := r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonInvoicedByBilling,
 			fmt.Sprintf("billing invoices the account from %s; OpenMeter only meters its usage", day))
 		return ctrl.Result{}, true, err
+	case live == nil:
+		// It ended, but OpenMeter invoiced what came after the switch date,
+		// which billing bills too: held until staff say it's credited.
+		res, err := r.syncWaiting(ctx, be, conditionReasonSwitchMissed, fmt.Errorf(
+			"OpenMeter's subscription %s ran past the switch date %s, so OpenMeter invoiced the account after it alongside billing, which holds its invoices. Credit what OpenMeter billed after the switch date, then annotate this entitlement %s",
+			overlap.Id, day, InvoiceRunOverlapCreditedAnnotation), subscriptionResyncAfter)
+		return res, true, err
 	}
 
 	// Asked for a stop far off, it reports when the current period ends;
@@ -183,6 +203,19 @@ func (r *BillingEntitlementReconciler) afterSwitch(
 		"OpenMeter's subscription %s still runs past the switch date %s, so OpenMeter invoices the account alongside billing, which holds its invoices; %s. Credit what OpenMeter billed after the switch date",
 		live.Id, day, ends), subscriptionResyncAfter)
 	return res, true, err
+}
+
+// ranPastSwitch is a subscription of the customer's that ran past the
+// switch date, whatever its status now: one still running, or one that was
+// canceled late and has since ended. OpenMeter keeps ended subscriptions,
+// so this stays true once it has been.
+func ranPastSwitch(subs []om.Subscription, date time.Time) *om.Subscription {
+	for i := range subs {
+		if subs[i].ActiveTo == nil || subs[i].ActiveTo.After(date) {
+			return &subs[i]
+		}
+	}
+	return nil
 }
 
 // chargeAfterSwitch reports whether a charge for account would be invoiced

@@ -252,11 +252,14 @@ is billing's.
 - After the switch date the account has no subscription and never gets one
   again. OpenMeter only meters its usage. The entitlement's
   `OpenMeterSubscriptionSynced` condition says `InvoicedByBilling` once
-  OpenMeter confirms nothing runs past the switch date. A subscription
-  still running then is canceled at the end of its current period, and
-  the condition is False with `InvoiceRunSwitchMissed`: billing holds the
-  account's invoices until someone credits what OpenMeter billed after the
-  switch date.
+  OpenMeter confirms no subscription ran past the switch date. One still
+  running then is canceled at the end of its current period, and the
+  condition is False with `InvoiceRunSwitchMissed`: billing holds the
+  account's invoices. It stays held after that subscription ends, since
+  OpenMeter has invoiced the months after the switch date that billing
+  bills too, until staff credit what OpenMeter billed after it and
+  annotate the entitlement `openmeter.miloapis.com/invoice-run-overlap-credited`
+  (any value, such as the credit note's number).
 - A charge that would be invoiced after the switch date isn't added to
   OpenMeter. It waits with reason `InvoicedByBilling`, for staff to add it
   to the account's upcoming invoice in billing.
