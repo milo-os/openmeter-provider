@@ -17,6 +17,7 @@ import (
 	om "github.com/openmeterio/openmeter/api/client/go"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 
 	"go.miloapis.com/openmeter-provider/internal/stripe"
 )
@@ -241,6 +242,34 @@ func TestReconcileInvoices_WhichStripeInvoicesAreStaffs(t *testing.T) {
 	}
 	if _, ok := fake.metadata["in_draft"]; ok {
 		t.Error("wrote metadata onto a draft")
+	}
+}
+
+func TestReconcileInvoices_SkipsBillingsInvoices(t *testing.T) {
+	// stripe-provider wrote this one for an invoice billing built: billing
+	// made its Milo Invoice.
+	written := stripeInvoice("in_billing", stripe.InvoiceStatusOpen, 190900)
+	written.Metadata = map[string]string{StripeMetadataMiloInvoice: "acme-2027-01-15"}
+	// A revision staff made of it is theirs, and is projected.
+	revision := stripeInvoice("in_billing_revision", stripe.InvoiceStatusOpen, 180000)
+	revision.Metadata = written.Metadata
+	account := baseBillingAccount()
+	si := &stripev1alpha1.StripeInvoice{
+		ObjectMeta: metav1.ObjectMeta{Name: "billing-acme-2027-01-15", Namespace: account.Namespace},
+		Spec: stripev1alpha1.StripeInvoiceSpec{
+			BillingAccountRef: stripev1alpha1.BillingAccountLocalRef{Name: account.Name},
+			Purpose:           stripev1alpha1.StripeInvoicePurposeInvoice,
+			Source:            &stripev1alpha1.StripeInvoiceSource{System: stripeInvoiceSourceBilling, InvoiceID: "acme-2027-01-15"},
+		},
+		Status: stripev1alpha1.StripeInvoiceStatus{InvoiceID: "in_billing"},
+	}
+
+	r, k8s, account, _ := newStripeInvoiceSyncReconciler(t, nil, []stripe.Invoice{written, revision}, si)
+	syncInvoices(t, r, account, 1)
+
+	got := miloInvoicesByStripeID(t, k8s)
+	if _, ok := got["in_billing_revision"]; !ok || len(got) != 1 {
+		t.Errorf("Invoices for Stripe invoices %v, want only the revision", keysOf(got))
 	}
 }
 
