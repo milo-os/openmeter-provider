@@ -221,6 +221,20 @@ is billing's.
   isn't canceled, and the condition is False with
   `InvoiceRunSwitchNotBillingDay`: OpenMeter would keep invoicing the
   account alongside billing until someone looks.
+- Staff can split an account on any other day: set the switch date to a day
+  after today, and annotate the entitlement
+  `openmeter.miloapis.com/end-on-switch-date: "true"`. Its subscription is
+  ended in the last half hour before the switch date.
+
+  | | OpenMeter bills | Billing bills |
+  |---|---|---|
+  | Usage | up to when the subscription ends | from the switch date |
+  | A fee in advance | the whole of a period that began before the switch date, with nothing credited | from its next period |
+  | A fee in arrears | the part of that period before the subscription ended | from its next period |
+
+  So nothing is billed twice. Usage in those last minutes, and the rest of
+  an arrears fee's period, aren't billed. If the provider misses that half
+  hour, the account is held with `InvoiceRunSwitchMissed`, as above.
 
 ## What Stays the Same
 

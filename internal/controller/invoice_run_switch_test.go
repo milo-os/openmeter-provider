@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -278,5 +279,88 @@ func TestBillingEntitlement_BillingInvoicesNewAccounts(t *testing.T) {
 			t.Errorf("calls = %v, want no subscription", omc.calls)
 		}
 		assertCondition(t, r, metav1.ConditionFalse, conditionReasonOpenMeterError)
+	})
+}
+
+// TestBillingEntitlement_EndOnSwitchDate: an account split on a day that
+// isn't an OpenMeter billing day, because staff asked for it.
+func TestBillingEntitlement_EndOnSwitchDate(t *testing.T) {
+	setup := func(t *testing.T, now time.Time) (*BillingEntitlementReconciler, *stopFake) {
+		t.Helper()
+		be := switchedEntitlement()
+		be.Annotations[EndOnSwitchDateAnnotation] = "true"
+		r, omc, _ := newStopReconciler(t, be, payingAccount())
+		r.Now = func() time.Time { return now }
+		omc.schedule = openmeter.ContractStopSchedule{Subscription: &om.Subscription{Id: "sub-1"}}
+		return r, omc
+	}
+	cancel := "CancelSubscriptions " + testAccountUID
+
+	t.Run("it waits for the last minutes before", func(t *testing.T) {
+		now := testSwitchDate.Add(-5 * time.Hour)
+		r, omc := setup(t, now)
+
+		res := reconcileEntitlement(t, r, testBEName)
+
+		if slices.Contains(omc.calls, cancel) {
+			t.Errorf("calls = %v, want the subscription left running", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonSwitchWaiting)
+		if want := untilJustAfter(testSwitchDate.Add(-endBeforeSwitch), now); res.RequeueAfter != want {
+			t.Errorf("RequeueAfter = %s, want %s", res.RequeueAfter, want)
+		}
+	})
+
+	t.Run("it ends before the switch date, so no usage is billed twice", func(t *testing.T) {
+		now := testSwitchDate.Add(-10 * time.Minute)
+		r, omc := setup(t, now)
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if !slices.Contains(omc.calls, cancel) {
+			t.Fatalf("calls = %v, want the subscription ended", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
+
+		// Past the switch date, nothing ran past it.
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusInactive, ActiveTo: &now}}
+		r.Now = func() time.Time { return testSwitchDate.Add(time.Minute) }
+		reconcileEntitlement(t, r, testBEName)
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
+	})
+
+	t.Run("billing isn't told until it has ended", func(t *testing.T) {
+		r, omc := setup(t, testSwitchDate.Add(-10*time.Minute))
+		omc.cancelFn = func(openmeter.CustomerKey) error { return errors.New("unavailable") }
+
+		_, _ = reconcileEntitlementErr(r, testBEName)
+
+		if c := subscriptionCondition(t, r); c != nil && c.Reason == conditionReasonInvoicedByBilling {
+			t.Errorf("condition = %s, want it not reported as ended", c.Reason)
+		}
+	})
+
+	t.Run("one still running past the switch date holds the invoices", func(t *testing.T) {
+		r, omc := setup(t, testSwitchDate.Add(time.Hour))
+		omc.subs = []om.Subscription{{Id: "sub-1", Status: om.SubscriptionStatusActive}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if slices.Contains(omc.calls, cancel) {
+			t.Errorf("calls = %v, want no cancel partway through a day billing bills", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchMissed)
+	})
+
+	t.Run("a billing day is canceled there as usual", func(t *testing.T) {
+		r, omc := setup(t, testSwitchDate.Add(-10*time.Minute))
+		omc.schedule.AlreadyScheduled = true
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if slices.Contains(omc.calls, cancel) {
+			t.Errorf("calls = %v, want the scheduled cancel left", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionTrue, conditionReasonSwitchScheduled)
 	})
 }
