@@ -191,8 +191,24 @@ func (r *BillingEntitlementReconciler) chargeContractCatchUp(ctx context.Context
 			done = caughtUpFees(be)
 		}
 	}
+	lineCount := map[string]int{}
+	for _, sp := range recurringFees(offer) {
+		lineCount[sp.Name]++
+	}
 	for _, sp := range recurringFees(offer) {
 		uid := string(be.UID) + "/" + sp.Name
+		if lineCount[sp.Name] > 1 {
+			// OpenMeter's lines only name the pricing, so which of its fees
+			// each is for can't be told.
+			if !done[sp.Name] {
+				unpriced = append(unpriced, fmt.Sprintf("%s (the contract charges it more than once)", feeDisplayName(sp)))
+				if err := r.recordCaughtUp(ctx, be, sp.Name); err != nil {
+					return 0, err
+				}
+				done[sp.Name] = true
+			}
+			continue
+		}
 		if done[sp.Name] {
 			// Caught up already. Until the first invoice is out, its line
 			// is recent, and invoiced with it.
