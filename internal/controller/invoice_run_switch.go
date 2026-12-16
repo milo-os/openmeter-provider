@@ -37,6 +37,15 @@ import (
 // reports NeverSubscribed. One whose subscription has ended isn't new.
 // OpenMeter has invoiced it, so it's converged as any other, onto the Offer
 // its contract stopped to, say, until billing switches it.
+//
+// An account can also be split on a day that isn't an OpenMeter billing
+// day, when staff ask for it (EndOnSwitchDateAnnotation). OpenMeter only
+// cancels a subscription between billing days immediately, so it's ended in
+// the last minutes before the switch date. OpenMeter then invoices usage up
+// to there and billing from the switch date, so none is billed twice, and
+// what's used in those minutes isn't billed. A fee period that began before
+// the switch date stays OpenMeter's: it doesn't credit one it has invoiced
+// in advance, and billing bills the fee from its next period.
 const (
 	// InvoiceRunSwitchDateAnnotation is billing's record of the account's
 	// switch date on its BillingEntitlement, as YYYY-MM-DD.
@@ -71,6 +80,16 @@ const (
 	// its subscription ran past. Until then the account's invoices stay
 	// held (InvoiceRunSwitchMissed).
 	InvoiceRunOverlapCreditedAnnotation = "openmeter.miloapis.com/invoice-run-overlap-credited"
+
+	// EndOnSwitchDateAnnotation is set to "true" on a BillingEntitlement by
+	// staff to end its subscription on the switch date even when OpenMeter's
+	// billing period doesn't end there.
+	EndOnSwitchDateAnnotation = "openmeter.miloapis.com/end-on-switch-date"
+
+	// endBeforeSwitch is how long before the switch date that subscription
+	// is ended: enough for every account to be, and tried again, when many
+	// switch on one day.
+	endBeforeSwitch = 30 * time.Minute
 
 	// EventReasonSwitchScheduled: the subscription was canceled at the
 	// switch date.
@@ -120,8 +139,13 @@ func (r *BillingEntitlementReconciler) reconcileSwitched(
 		res, err := r.openMeterFailed(ctx, be, fmt.Errorf("cancel the subscription at the switch date: %w", err))
 		return res, true, err
 	}
+	onBillingDay := schedule.Scheduled || schedule.AlreadyScheduled
+	if be.Annotations[EndOnSwitchDateAnnotation] == "true" && schedule.Subscription != nil && !onBillingDay {
+		res, err := r.endBeforeSwitchDate(ctx, logger, be, customerKey, date)
+		return res, true, err
+	}
 	switch {
-	case schedule.Scheduled || schedule.AlreadyScheduled:
+	case onBillingDay:
 		if schedule.Scheduled {
 			logger.Info("canceled the subscription at the switch date", "switchDate", day)
 			r.event(be, "Normal", EventReasonSwitchScheduled, fmt.Sprintf(
@@ -150,6 +174,34 @@ func (r *BillingEntitlementReconciler) reconcileSwitched(
 			day, schedule.Subscription.Id), subscriptionResyncAfter)
 		return res, true, err
 	}
+}
+
+// endBeforeSwitchDate ends, in the last minutes before its switch date, the
+// subscription of an account split between OpenMeter billing days. Until
+// then it's reported as waiting: if it never ends, the account's invoices
+// are held (see afterSwitch).
+func (r *BillingEntitlementReconciler) endBeforeSwitchDate(
+	ctx context.Context,
+	logger logr.Logger,
+	be *billingv1alpha1.BillingEntitlement,
+	customerKey openmeter.CustomerKey,
+	date time.Time,
+) (ctrl.Result, error) {
+	now := r.now()
+	day := date.Format(time.DateOnly)
+	if from := date.Add(-endBeforeSwitch); now.Before(from) {
+		_, err := r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonSwitchWaiting, fmt.Sprintf(
+			"billing invoices the account from %s: OpenMeter's subscription is ended just before, at %s",
+			day, from.Format(time.RFC3339)))
+		return ctrl.Result{RequeueAfter: untilJustAfter(from, now)}, err
+	}
+	if err := r.OpenMeterClient.CancelSubscriptions(ctx, customerKey); err != nil {
+		return r.openMeterFailed(ctx, be, fmt.Errorf("end the subscription before the switch date: %w", err))
+	}
+	logger.Info("ended the subscription before the switch date", "switchDate", day)
+	_, err := r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonInvoicedByBilling,
+		fmt.Sprintf("billing invoices the account from %s, and its OpenMeter subscription has ended", day))
+	return ctrl.Result{RequeueAfter: untilJustAfter(date, now)}, err
 }
 
 // reconcileNeverSubscribed leaves an account that has never had a
