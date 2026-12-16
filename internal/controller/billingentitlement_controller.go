@@ -152,6 +152,8 @@ const (
 // non-deleting entitlement per account, and OpenMeter one live subscription
 // per customer, so "the customer's subscription" is unambiguous.
 //
+//   - An account that has never had a subscription, where billing invoices new accounts
+//     (BillingInvoicesNewAccounts): it's left without one.
 //   - offerRef switched: the subscription changes plan immediately.
 //   - Offer re-published as a new plan version: the subscription migrates
 //     immediately (see openmeter.nextSubscriptionStep for why not at the
@@ -177,6 +179,10 @@ type BillingEntitlementReconciler struct {
 	OpenMeterClient openmeter.Client
 	Recorder        record.EventRecorder
 	Log             logr.Logger
+	// BillingInvoicesNewAccounts leaves an account that has never had a
+	// subscription without one: billing invoices it from the start (see
+	// invoice_run_switch.go).
+	BillingInvoicesNewAccounts bool
 	// Now returns the current time; time.Now when unset.
 	Now func() time.Time
 }
@@ -234,6 +240,10 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	// without a subscription (see invoice_run_switch.go).
 	if res, done, err := r.reconcileSwitched(ctx, logger, &be, customerKey); done {
 		return res, err
+	}
+	// An account billing invoices from the start: it never has one.
+	if done, err := r.reconcileNeverSubscribed(ctx, &be, customerKey); done {
+		return ctrl.Result{}, err
 	}
 	// A contract set to stop: canceled at the stop in its last month, then
 	// moved onto the Offer it stops to (see contract_stop.go).

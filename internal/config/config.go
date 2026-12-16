@@ -121,6 +121,31 @@ type OpenMeterConfig struct {
 	// runs with authentication disabled. In production a real token (from
 	// external-secrets) should always be set.
 	APISecret string `json:"apiSecret,omitempty"`
+
+	// NewAccounts is who invoices an account that has never had an OpenMeter
+	// subscription: OpenMeter, the default, which subscribes it to its
+	// Offer's plan, or Billing, which builds its invoices itself, so
+	// OpenMeter only meters its usage. An account that has had one, even
+	// if it's ended, stays OpenMeter's until billing switches it. Set Billing only where billing's
+	// invoiceRun is On, or new accounts aren't invoiced at all.
+	NewAccounts AccountInvoicer `json:"newAccounts,omitempty"`
+}
+
+// AccountInvoicer is who invoices an account. See OpenMeterConfig.NewAccounts.
+type AccountInvoicer string
+
+const (
+	AccountInvoicerOpenMeter AccountInvoicer = "OpenMeter"
+	AccountInvoicerBilling   AccountInvoicer = "Billing"
+)
+
+// Validate refuses a value that isn't one of the two.
+func (a AccountInvoicer) Validate() error {
+	switch a {
+	case "", AccountInvoicerOpenMeter, AccountInvoicerBilling:
+		return nil
+	}
+	return fmt.Errorf("openMeter.newAccounts must be %s or %s, not %q", AccountInvoicerOpenMeter, AccountInvoicerBilling, a)
 }
 
 // RestConfig returns the *rest.Config used to connect to the Milo control plane.
