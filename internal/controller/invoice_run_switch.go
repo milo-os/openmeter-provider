@@ -30,6 +30,11 @@ import (
 // arrears and nothing in advance, and nothing it billed before is
 // credited. After the switch date the account has no subscription, and
 // never gets one again: OpenMeter only meters its usage.
+//
+// Where billing invoices new accounts (openMeter.newAccounts: Billing), an
+// account without a subscription never gets one, and there's nothing to
+// split. Billing takes it as its own from the start once this reports
+// InvoicedByBilling for an account it hasn't switched.
 const (
 	// InvoiceRunSwitchDateAnnotation is billing's record of the account's
 	// switch date on its BillingEntitlement, as YYYY-MM-DD.
@@ -47,7 +52,7 @@ const (
 	// splitting a period. Someone has to look.
 	conditionReasonSwitchNotBillingDay = "InvoiceRunSwitchNotBillingDay"
 	// conditionReasonInvoicedByBilling: past the switch date, with no
-	// subscription running past it. Billing invoices the account, and
+	// subscription running past it, or never subscribed. Billing invoices the account, and
 	// OpenMeter only meters it.
 	conditionReasonInvoicedByBilling = "InvoicedByBilling"
 	// conditionReasonSwitchMissed: past the switch date, OpenMeter's
@@ -138,6 +143,36 @@ func (r *BillingEntitlementReconciler) reconcileSwitched(
 			day, schedule.Subscription.Id), subscriptionResyncAfter)
 		return res, true, err
 	}
+}
+
+// reconcileNeverSubscribed leaves an account without a subscription as it
+// is where billing invoices new accounts. done is false for one that has a
+// subscription, which goes on being converged until billing switches the
+// account.
+func (r *BillingEntitlementReconciler) reconcileNeverSubscribed(
+	ctx context.Context,
+	be *billingv1alpha1.BillingEntitlement,
+	customerKey openmeter.CustomerKey,
+) (done bool, err error) {
+	if !r.BillingInvoicesNewAccounts {
+		return false, nil
+	}
+	subs, err := r.OpenMeterClient.ListSubscriptions(ctx, customerKey)
+	if err != nil && !errors.Is(err, openmeter.ErrCustomerNotFound) {
+		// Not knowing isn't the same as having none.
+		_, err := r.openMeterFailed(ctx, be, fmt.Errorf("list subscriptions: %w", err))
+		return true, err
+	}
+	now := r.now()
+	for i := range subs {
+		// Running, or starting later.
+		if subs[i].ActiveTo == nil || subs[i].ActiveTo.After(now) {
+			return false, nil
+		}
+	}
+	_, err = r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonInvoicedByBilling,
+		"billing invoices the account; OpenMeter only meters its usage")
+	return true, err
 }
 
 // afterSwitch checks, once the switch date has passed, that OpenMeter's

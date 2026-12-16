@@ -131,6 +131,9 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 			}
 
 			if serverConfig.OpenMeter != nil {
+				if err := serverConfig.OpenMeter.NewAccounts.Validate(); err != nil {
+					return err
+				}
 				openMeterClient, err := openmeter.NewClient(
 					serverConfig.OpenMeter.ServerURL,
 					serverConfig.OpenMeter.APISecret,
@@ -166,7 +169,8 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 					return fmt.Errorf("creating Offer controller: %w", err)
 				}
 				if err = (&controller.BillingEntitlementReconciler{
-					OpenMeterClient: openMeterClient,
+					OpenMeterClient:            openMeterClient,
+					BillingInvoicesNewAccounts: serverConfig.OpenMeter.NewAccounts == config.AccountInvoicerBilling,
 				}).SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating BillingEntitlement controller: %w", err)
 				}

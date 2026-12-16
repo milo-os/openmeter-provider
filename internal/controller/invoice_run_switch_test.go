@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -208,5 +209,54 @@ func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
 			t.Errorf("calls = %v, want none", omc.calls)
 		}
 		assertCondition(t, r, metav1.ConditionFalse, conditionReasonSwitchNotBillingDay)
+	})
+}
+
+// Where billing invoices new accounts, one without a subscription never
+// gets one, and one that has it keeps it.
+func TestBillingEntitlement_BillingInvoicesNewAccounts(t *testing.T) {
+	now := testSwitchDate
+	ended, later := now.Add(-time.Hour), now.AddDate(0, 1, 0)
+	for name, tc := range map[string]struct {
+		subs       []om.Subscription
+		err        error
+		openMeter  bool
+		subscribes bool
+	}{
+		"no subscription":               {},
+		"no customer yet":               {err: openmeter.ErrCustomerNotFound},
+		"one that has ended":            {subs: []om.Subscription{{Id: "sub-1", ActiveTo: &ended}}},
+		"a running one":                 {subs: []om.Subscription{{Id: "sub-1"}}, subscribes: true},
+		"one ending later":              {subs: []om.Subscription{{Id: "sub-1", ActiveTo: &later}}, subscribes: true},
+		"where OpenMeter invoices them": {openMeter: true, subscribes: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, omc, _ := newStopReconciler(t, testEntitlement(testBEName, "test-offer"), payingAccount())
+			r.Now = func() time.Time { return now }
+			r.BillingInvoicesNewAccounts = !tc.openMeter
+			omc.subs, omc.listErr = tc.subs, tc.err
+
+			reconcileEntitlement(t, r, testBEName)
+
+			if got := len(omc.ensureCalls) > 0; got != tc.subscribes {
+				t.Fatalf("calls = %v, want a subscription ensured: %v", omc.calls, tc.subscribes)
+			}
+			if !tc.subscribes {
+				assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
+			}
+		})
+	}
+
+	t.Run("not knowing isn't having none", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, testEntitlement(testBEName, "test-offer"), payingAccount())
+		r.BillingInvoicesNewAccounts = true
+		omc.listErr = errors.New("OpenMeter is down")
+		if _, err := reconcileEntitlementErr(r, testBEName); err == nil {
+			t.Fatal("no error, so it isn't tried again")
+		}
+		if len(omc.ensureCalls) != 0 {
+			t.Errorf("calls = %v, want no subscription", omc.calls)
+		}
+		assertCondition(t, r, metav1.ConditionFalse, conditionReasonOpenMeterError)
 	})
 }

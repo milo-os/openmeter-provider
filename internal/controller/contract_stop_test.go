@@ -26,6 +26,7 @@ type stopFake struct {
 	schedule  openmeter.ContractStopSchedule
 	scheduled []time.Time
 	subs      []om.Subscription
+	listErr   error
 }
 
 func (f *stopFake) ScheduleContractStop(_ context.Context, _ openmeter.CustomerKey, stop time.Time) (openmeter.ContractStopSchedule, error) {
@@ -36,7 +37,7 @@ func (f *stopFake) ScheduleContractStop(_ context.Context, _ openmeter.CustomerK
 
 func (f *stopFake) ListSubscriptions(context.Context, openmeter.CustomerKey) ([]om.Subscription, error) {
 	f.calls = append(f.calls, "ListSubscriptions")
-	return f.subs, nil
+	return f.subs, f.listErr
 }
 
 // paygOffer is the Offer a stopped contract moves onto.
