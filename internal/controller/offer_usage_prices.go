@@ -83,10 +83,14 @@ func OfferUsagePrices(offer *billingv1alpha1.Offer, definitions []billingv1alpha
 }
 
 // serviceKey is an Offer line's key: its snapshot's, or the pricing's name
-// in a snapshot taken before keys existed.
+// in a snapshot taken before keys existed. A draft's line at a location that
+// isn't given a key has its location in it, as billing's does.
 func serviceKey(sp billingv1alpha1.ServicePricingSnapshot) string {
-	if sp.Key != "" {
+	switch {
+	case sp.Key != "":
 		return sp.Key
+	case sp.Location != "":
+		return sp.Name + "-" + sp.Location
 	}
 	return sp.Name
 }
