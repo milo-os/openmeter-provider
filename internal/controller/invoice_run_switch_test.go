@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -212,8 +213,8 @@ func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
 	})
 }
 
-// Where billing invoices new accounts, one without a subscription never
-// gets one, and one that has it keeps it.
+// Where billing invoices new accounts, one that has never had a subscription
+// never gets one, and one that has is converged as before.
 func TestBillingEntitlement_BillingInvoicesNewAccounts(t *testing.T) {
 	now := testSwitchDate
 	ended, later := now.Add(-time.Hour), now.AddDate(0, 1, 0)
@@ -225,7 +226,7 @@ func TestBillingEntitlement_BillingInvoicesNewAccounts(t *testing.T) {
 	}{
 		"no subscription":               {},
 		"no customer yet":               {err: openmeter.ErrCustomerNotFound},
-		"one that has ended":            {subs: []om.Subscription{{Id: "sub-1", ActiveTo: &ended}}},
+		"one that has ended":            {subs: []om.Subscription{{Id: "sub-1", ActiveTo: &ended}}, subscribes: true},
 		"a running one":                 {subs: []om.Subscription{{Id: "sub-1"}}, subscribes: true},
 		"one ending later":              {subs: []om.Subscription{{Id: "sub-1", ActiveTo: &later}}, subscribes: true},
 		"where OpenMeter invoices them": {openMeter: true, subscribes: true},
@@ -242,10 +243,29 @@ func TestBillingEntitlement_BillingInvoicesNewAccounts(t *testing.T) {
 				t.Fatalf("calls = %v, want a subscription ensured: %v", omc.calls, tc.subscribes)
 			}
 			if !tc.subscribes {
-				assertCondition(t, r, metav1.ConditionTrue, conditionReasonInvoicedByBilling)
+				assertCondition(t, r, metav1.ConditionTrue, conditionReasonNeverSubscribed)
 			}
 		})
 	}
+
+	t.Run("a stopped contract moves onto the offer it stops to", func(t *testing.T) {
+		r, omc, _ := newStopReconciler(t, stoppingEntitlement(), payingAccount())
+		r.Now = func() time.Time { return testStop.Add(time.Hour) }
+		r.BillingInvoicesNewAccounts = true
+		be, _ := getEntitlement(t, r, testBEName)
+		be.Annotations[ContractStopAtAnnotation] = testStop.Format(time.RFC3339)
+		if err := r.Update(context.Background(), be); err != nil {
+			t.Fatal(err)
+		}
+		stopped := testStop
+		omc.subs = []om.Subscription{{Id: "sub-1", ActiveTo: &stopped}}
+
+		reconcileEntitlement(t, r, testBEName)
+
+		if len(omc.ensureCalls) != 1 || omc.ensureCalls[0].PlanKey != planKeyForOffer(paygOffer()) {
+			t.Fatalf("calls = %v, want it subscribed to payg", omc.calls)
+		}
+	})
 
 	t.Run("not knowing isn't having none", func(t *testing.T) {
 		r, omc, _ := newStopReconciler(t, testEntitlement(testBEName, "test-offer"), payingAccount())

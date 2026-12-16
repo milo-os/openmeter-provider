@@ -152,7 +152,7 @@ const (
 // non-deleting entitlement per account, and OpenMeter one live subscription
 // per customer, so "the customer's subscription" is unambiguous.
 //
-//   - An account with no subscription, where billing invoices new accounts
+//   - An account that has never had a subscription, where billing invoices new accounts
 //     (BillingInvoicesNewAccounts): it's left without one.
 //   - offerRef switched: the subscription changes plan immediately.
 //   - Offer re-published as a new plan version: the subscription migrates
@@ -179,8 +179,8 @@ type BillingEntitlementReconciler struct {
 	OpenMeterClient openmeter.Client
 	Recorder        record.EventRecorder
 	Log             logr.Logger
-	// BillingInvoicesNewAccounts leaves an account that has no subscription
-	// without one: billing invoices it from the start (see
+	// BillingInvoicesNewAccounts leaves an account that has never had a
+	// subscription without one: billing invoices it from the start (see
 	// invoice_run_switch.go).
 	BillingInvoicesNewAccounts bool
 	// Now returns the current time; time.Now when unset.

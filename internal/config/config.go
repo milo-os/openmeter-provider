@@ -122,11 +122,11 @@ type OpenMeterConfig struct {
 	// external-secrets) should always be set.
 	APISecret string `json:"apiSecret,omitempty"`
 
-	// NewAccounts is who invoices an account that has no OpenMeter
-	// subscription yet: OpenMeter, the default, which subscribes it to its
+	// NewAccounts is who invoices an account that has never had an OpenMeter
+	// subscription: OpenMeter, the default, which subscribes it to its
 	// Offer's plan, or Billing, which builds its invoices itself, so
-	// OpenMeter only meters its usage. An account with a subscription keeps
-	// it until billing switches it. Set Billing only where billing's
+	// OpenMeter only meters its usage. An account that has had one, even
+	// if it's ended, stays OpenMeter's until billing switches it. Set Billing only where billing's
 	// invoiceRun is On, or new accounts aren't invoiced at all.
 	NewAccounts AccountInvoicer `json:"newAccounts,omitempty"`
 }

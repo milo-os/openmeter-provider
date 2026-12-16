@@ -32,9 +32,11 @@ import (
 // never gets one again: OpenMeter only meters its usage.
 //
 // Where billing invoices new accounts (openMeter.newAccounts: Billing), an
-// account without a subscription never gets one, and there's nothing to
-// split. Billing takes it as its own from the start once this reports
-// InvoicedByBilling for an account it hasn't switched.
+// account that has never had a subscription never gets one, and there's
+// nothing to split: billing takes it as its own from the start once this
+// reports NeverSubscribed. One whose subscription has ended isn't new.
+// OpenMeter has invoiced it, so it's converged as any other, onto the Offer
+// its contract stopped to, say, until billing switches it.
 const (
 	// InvoiceRunSwitchDateAnnotation is billing's record of the account's
 	// switch date on its BillingEntitlement, as YYYY-MM-DD.
@@ -52,9 +54,14 @@ const (
 	// splitting a period. Someone has to look.
 	conditionReasonSwitchNotBillingDay = "InvoiceRunSwitchNotBillingDay"
 	// conditionReasonInvoicedByBilling: past the switch date, with no
-	// subscription running past it, or never subscribed. Billing invoices the account, and
+	// subscription running past it. Billing invoices the account, and
 	// OpenMeter only meters it.
 	conditionReasonInvoicedByBilling = "InvoicedByBilling"
+	// conditionReasonNeverSubscribed: OpenMeter has never had a
+	// subscription for the account, and won't: billing invoices it from the
+	// start. Billing bills everything since then, so it's never said of an
+	// account OpenMeter may have invoiced.
+	conditionReasonNeverSubscribed = "NeverSubscribed"
 	// conditionReasonSwitchMissed: past the switch date, OpenMeter's
 	// subscription still runs. Billing holds the account's invoices.
 	conditionReasonSwitchMissed = "InvoiceRunSwitchMissed"
@@ -145,10 +152,10 @@ func (r *BillingEntitlementReconciler) reconcileSwitched(
 	}
 }
 
-// reconcileNeverSubscribed leaves an account without a subscription as it
-// is where billing invoices new accounts. done is false for one that has a
-// subscription, which goes on being converged until billing switches the
-// account.
+// reconcileNeverSubscribed leaves an account that has never had a
+// subscription without one, where billing invoices new accounts. done is
+// false for one that has, even if it's ended, which goes on being converged
+// until billing switches the account.
 func (r *BillingEntitlementReconciler) reconcileNeverSubscribed(
 	ctx context.Context,
 	be *billingv1alpha1.BillingEntitlement,
@@ -163,15 +170,11 @@ func (r *BillingEntitlementReconciler) reconcileNeverSubscribed(
 		_, err := r.openMeterFailed(ctx, be, fmt.Errorf("list subscriptions: %w", err))
 		return true, err
 	}
-	now := r.now()
-	for i := range subs {
-		// Running, or starting later.
-		if subs[i].ActiveTo == nil || subs[i].ActiveTo.After(now) {
-			return false, nil
-		}
+	if len(subs) > 0 {
+		return false, nil
 	}
-	_, err = r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonInvoicedByBilling,
-		"billing invoices the account; OpenMeter only meters its usage")
+	_, err = r.setSyncedCondition(ctx, be, metav1.ConditionTrue, conditionReasonNeverSubscribed,
+		"billing invoices the account from the start; OpenMeter only meters its usage")
 	return true, err
 }
 
