@@ -248,6 +248,39 @@ func TestScope(t *testing.T) {
 	}
 }
 
+// Invoices nothing updates any more were never sent, so the account doesn't
+// owe them.
+func TestGet_LeavesOutLeftoverInvoices(t *testing.T) {
+	annotated := func(name, annotation string) *billingv1alpha1.Invoice {
+		inv := invoice("organization-acme", "main", name, "1000000.00")
+		if annotation != "" {
+			inv.Annotations = map[string]string{annotation: "x"}
+		}
+		return inv
+	}
+	for name, tt := range map[string]struct {
+		inv  *billingv1alpha1.Invoice
+		owed bool
+	}{
+		"amberflo-provider's":                 {annotated("main-2026-09", "amberflo.billing.miloapis.com/invoiceKey"), false},
+		"one OpenMeter was still gathering":   {annotated("main-2026-10", "openmeter.miloapis.com/invoiceId"), false},
+		"one OpenMeter issued":                {annotated("main-2026-10-1a1099475d", "openmeter.miloapis.com/invoiceId"), true},
+		"a name that only looks like a month": {annotated("main-2-2026-10", "openmeter.miloapis.com/invoiceId"), true},
+		"one billing built":                   {annotated("main-2026-10", ""), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := newREST(t, account("organization-acme", "main"), tt.inv)
+			obj, err := r.Get(in("organization-acme", "acme"), "main", &metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got := len(obj.(*usagev1alpha1.BillingAccountLedger).Status.Entries) > 0; got != tt.owed {
+				t.Errorf("in the ledger = %v, want %v", got, tt.owed)
+			}
+		})
+	}
+}
+
 // Each of Stripe's balance transaction types is an Adjustment, an
 // Overpayment, or left out because an invoice or a credit note already
 // counts it. The types are every value of the Stripe client's
