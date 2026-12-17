@@ -1,6 +1,10 @@
 # Tells Milo to proxy usage.billing.miloapis.com/v1alpha1 to the usage API
 # server. Apply it to Milo, not to the cluster the server runs in. Milo
 # reaches the Service by its cluster DNS name.
+#
+# An APIService takes the whole group and version, so every resource the
+# server serves (usagequeries, billingaccountledgers) is registered by this
+# one object and shows up in Milo's discovery from the server's own.
 apiVersion: apiregistration.k8s.io/v1
 kind: APIService
 metadata:
