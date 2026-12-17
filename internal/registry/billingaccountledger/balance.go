@@ -38,8 +38,9 @@ type customerBalance struct {
 //     invoice, or handed back. The invoice's amountDue is already lower.
 //   - invoice_too_small, invoice_too_large: an invoice Stripe couldn't
 //     charge, carried in the balance to the next one.
-//   - credit_note: a credit note credited to the balance. The credit note
-//     is on its invoice.
+//   - credit_note: a credit note credited to the balance, when the credit
+//     note is on one of the account's invoices. An invoice OpenMeter made
+//     doesn't list its credit notes, so there it's an Adjustment.
 //
 // Account credit stripe-provider moved for an invoice to use is left out too,
 // whatever its type: the invoice's creditsApplied counts it.
@@ -53,21 +54,27 @@ var (
 		"unapplied_from_invoice": true,
 		"invoice_too_small":      true,
 		"invoice_too_large":      true,
-		"credit_note":            true,
+		creditNoteType:           true,
 	}
 	overpaymentType = "invoice_overpaid"
 )
+
+const creditNoteType = "credit_note"
 
 var signedAmount = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
 
 // balanceChanges are the customer's balance transactions as the ledger
 // takes them. invoiceNames are the account's Invoice names by Stripe
-// invoice id, which names the invoice an overpayment came from. Amounts
-// keep Stripe's sign, which is the ledger's.
-func balanceChanges(transactions []stripev1alpha1.StripeCustomerBalanceTransaction, invoiceNames map[string]string) []ledger.BalanceChange {
+// invoice id, which names the invoice an overpayment came from, and
+// creditNotes the ids of the credit notes on its invoices. Amounts keep
+// Stripe's sign, which is the ledger's.
+func balanceChanges(transactions []stripev1alpha1.StripeCustomerBalanceTransaction, invoiceNames map[string]string, creditNotes map[string]bool) []ledger.BalanceChange {
 	var out []ledger.BalanceChange
 	for _, t := range transactions {
-		if t.AccountCredit || countedByInvoices[t.Type] || !signedAmount.MatchString(t.Amount) || t.Time.IsZero() {
+		// One read before stripe-provider reported creditNote can't be
+		// looked for.
+		unlisted := t.Type == creditNoteType && t.CreditNote != "" && !creditNotes[t.CreditNote]
+		if t.AccountCredit || countedByInvoices[t.Type] && !unlisted || !signedAmount.MatchString(t.Amount) || t.Time.IsZero() {
 			continue
 		}
 		change := ledger.BalanceChange{
@@ -99,6 +106,17 @@ func stripeInvoiceNames(invoices []billingv1alpha1.Invoice) map[string]string {
 	return names
 }
 
+// listedCreditNotes are the ids of the credit notes on invoices.
+func listedCreditNotes(invoices []billingv1alpha1.Invoice) map[string]bool {
+	ids := map[string]bool{}
+	for i := range invoices {
+		for _, cn := range invoices[i].Status.CreditNotes {
+			ids[cn.ID] = true
+		}
+	}
+	return ids
+}
+
 // ledgerAccount is what billing's ledger.Build works the account's ledger
 // out from: its invoices, and the customer's balance with Stripe and the
 // changes to it that no invoice counts.
@@ -106,7 +124,7 @@ func ledgerAccount(invoices []billingv1alpha1.Invoice, customer customerBalance)
 	return ledger.Account{
 		Invoices:        invoices,
 		CustomerBalance: customer.balance,
-		BalanceChanges:  balanceChanges(customer.transactions, stripeInvoiceNames(invoices)),
+		BalanceChanges:  balanceChanges(customer.transactions, stripeInvoiceNames(invoices), listedCreditNotes(invoices)),
 	}
 }
 

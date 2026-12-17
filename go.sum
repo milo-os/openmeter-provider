@@ -218,8 +218,8 @@ github.com/lithammer/shortuuid/v3 v3.0.7 h1:trX0KTHy4Pbwo/6ia8fscyHoGA+mf1jWbPJV
 github.com/lithammer/shortuuid/v3 v3.0.7/go.mod h1:vMk8ke37EmiewwolSO1NLW8vP4ZaKlRuDIi8tWWmAts=
 github.com/magefile/mage v1.17.2 h1:fyXVu1eadI8Ap1HCCNgEhJ5McIWiYhLR8uol64ZZc40=
 github.com/magefile/mage v1.17.2/go.mod h1:Yj51kqllmsgFpvvSzgrZPK9WtluG3kUhFaBUVLo4feA=
-github.com/milo-os/stripe-provider v0.5.1-0.20261217143856-d8ef036f2e6a h1:fJ5w4bV3wH5J1TfSj9HexaDyg8pM424ORgpMD41sFXg=
-github.com/milo-os/stripe-provider v0.5.1-0.20261217143856-d8ef036f2e6a/go.mod h1:mDbOhNpIgc6ifUY73FK3N4PZgdLCIBXQsd284zZOXW0=
+github.com/milo-os/stripe-provider v0.5.1-0.20261217151530-c58ee99c2832 h1:0+4mB7HdJJjr8UXCVpjPWsTgrv2zvVgs+L/ud+5ZkL0=
+github.com/milo-os/stripe-provider v0.5.1-0.20261217151530-c58ee99c2832/go.mod h1:mDbOhNpIgc6ifUY73FK3N4PZgdLCIBXQsd284zZOXW0=
 github.com/mitchellh/go-wordwrap v1.0.1 h1:TLuKupo69TCn6TQSyGxwI1EblZZEsQ0vMlAFQflz0v0=
 github.com/mitchellh/go-wordwrap v1.0.1/go.mod h1:R62XHJLzvMFRBbcrT7m7WgmE1eOyTSsCt+hzestvNj0=
 github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
