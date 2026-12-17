@@ -92,6 +92,11 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 		return ctrl.Result{}, nil
 	}
 	ctx = log.IntoContext(ctx, logger.WithValues("billingAccount", ir.Spec.BillingAccountRef.Name, "mode", ir.Spec.Mode))
+	if ir.Spec.Mode == billingv1alpha1.InvoiceRequestModePreview {
+		if billings, err := r.billingAnswers(ctx, &ir); err != nil || billings {
+			return ctrl.Result{}, err
+		}
+	}
 
 	if ir.Spec.Mode != billingv1alpha1.InvoiceRequestModePreview {
 		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonUnsupported, fmt.Sprintf(
@@ -138,6 +143,22 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 		return r.openMeterFailed(ctx, &ir, fmt.Errorf("get customer: %w", err))
 	}
 	return r.previewNextInvoice(ctx, &ir, &account, openmeter.CustomerID(customer.Id))
+}
+
+// billingAnswers reports whether a preview is billing's to answer: of an
+// account billing invoices, where OpenMeter has nothing to show, or of a
+// change of Offer, which only those have.
+func (r *InvoiceRequestReconciler) billingAnswers(ctx context.Context, ir *billingv1alpha1.InvoiceRequest) (bool, error) {
+	if ir.Spec.OfferChange != nil {
+		return true, nil
+	}
+	var account billingv1alpha1.BillingAccount
+	account.Namespace, account.Name = ir.Namespace, ir.Spec.BillingAccountRef.Name
+	be, err := r.entitlementFor(ctx, &account)
+	if err != nil || be == nil {
+		return false, err
+	}
+	return apimeta.IsStatusConditionTrue(be.Status.Conditions, billingv1alpha1.BillingEntitlementConditionInvoiceRun), nil
 }
 
 // previewFirstInvoice works out a contract's first invoice before it
