@@ -14,7 +14,7 @@ require (
 	github.com/prometheus/client_model v0.6.3
 	github.com/shopspring/decimal v1.4.0
 	github.com/spf13/cobra v1.10.2
-	go.miloapis.com/billing v0.19.1-0.20261217181215-92de44ebf626
+	go.miloapis.com/billing v0.19.1-0.20261217211635-6dadbdb70b58
 	go.miloapis.com/instrumentation v0.6.0
 	go.miloapis.com/stripe-provider v0.0.0-00010101000000-000000000000
 	go.uber.org/zap v1.28.0
@@ -158,7 +158,7 @@ require (
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
-	k8s.io/apiextensions-apiserver v0.37.3 // indirect
+	k8s.io/apiextensions-apiserver v0.37.4 // indirect
 	k8s.io/kms v0.37.4 // indirect
 	k8s.io/streaming v0.37.4 // indirect
 	sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.36.0 // indirect
