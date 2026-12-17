@@ -280,7 +280,7 @@ func TestBalanceChanges_EveryStripeType(t *testing.T) {
 		t.Run(stripeType, func(t *testing.T) {
 			tx := transaction("cbtxn_1", stripeType, "-12.50", now)
 			tx.Description, tx.Invoice = "Why", "in_1"
-			got := balanceChanges([]stripev1alpha1.StripeCustomerBalanceTransaction{tx}, map[string]string{"in_1": "main-2026-11"})
+			got := balanceChanges([]stripev1alpha1.StripeCustomerBalanceTransaction{tx}, map[string]string{"in_1": "main-2026-11"}, nil)
 			if want == leftOut {
 				if len(got) != 0 {
 					t.Fatalf("changes = %+v, want none: an invoice or credit note already counts it", got)
@@ -317,7 +317,7 @@ func TestBalanceChanges(t *testing.T) {
 		// What can't be an entry is left out: no amount, no time.
 		transaction("cbtxn_bad", "adjustment", "lots", now),
 		{ID: "cbtxn_undated", Type: "adjustment", Amount: "-1.00"},
-	}, map[string]string{"in_1": "main-2026-11"})
+	}, map[string]string{"in_1": "main-2026-11"}, nil)
 	if len(got) != 3 || got[0].Amount != "30.00" || got[1].Amount != "-40.00" ||
 		got[2].Kind != ledger.BalanceChangeOverpayment || got[2].InvoiceName != "" {
 		t.Errorf("changes = %+v", got)
@@ -391,6 +391,32 @@ func TestGet_CustomerBalance(t *testing.T) {
 		if s := obj.(*usagev1alpha1.BillingAccountLedger).Status; s.Balance != "20.00" || s.BalanceMismatch != "" ||
 			len(s.Entries) != 2 || s.Entries[1].Type != usagev1alpha1.LedgerEntryCredit || s.Entries[1].Amount != "-40.00" {
 			t.Errorf("balance %s, mismatch %q, entries %+v; want the invoice and one credit of 40.00", s.Balance, s.BalanceMismatch, s.Entries)
+		}
+	})
+
+	// A credit note credited to the balance is on its invoice, unless
+	// OpenMeter made the invoice: then the change to the balance is all the
+	// ledger has of it.
+	t.Run("credit notes", func(t *testing.T) {
+		paid := func(name string) *billingv1alpha1.Invoice {
+			inv := invoice("organization-acme", "main", name, "60.00")
+			inv.Status.Phase, inv.Status.AmountDue, inv.Status.AmountPaid = billingv1alpha1.InvoicePhasePaid, "0", "60.00"
+			return inv
+		}
+		listed, unlisted := paid("main-1"), paid("main-2")
+		listed.Status.CreditNotes = []billingv1alpha1.InvoiceCreditNote{{
+			ID: "cn_listed", Status: billingv1alpha1.InvoiceCreditNoteStatusIssued, Amount: "10.00", IssuedAt: metav1.NewTime(now),
+		}}
+		onListed, onUnlisted := transaction("cbtxn_1", "credit_note", "-10.00", now), transaction("cbtxn_2", "credit_note", "-7.00", now)
+		onListed.CreditNote, onUnlisted.CreditNote = "cn_listed", "cn_unlisted"
+		r, _ := newREST(t, main, listed, unlisted, stripeCustomer(main, "-17.00", onListed, onUnlisted))
+		obj, err := r.Get(in("organization-acme", "acme"), "main", &metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		s := obj.(*usagev1alpha1.BillingAccountLedger).Status
+		if s.Balance != "-17.00" || s.BalanceMismatch != "" || s.Totals.CreditNotes != "10.00" || s.Totals.Adjusted != "-7.00" {
+			t.Errorf("balance %s, mismatch %q, totals %+v; want each credit note once", s.Balance, s.BalanceMismatch, s.Totals)
 		}
 	})
 
