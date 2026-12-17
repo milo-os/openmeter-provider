@@ -90,10 +90,11 @@ type InvoiceWriterConfig struct {
 	// in OpenMeter, and finds it by. Defaults to "Datum invoice writer".
 	AppName string `json:"appName,omitempty"`
 
-	// CustomChargePricing names the ServicePricing, in milo-system, that a
-	// charge staff add without a catalog item is invoiced under. Its
-	// Product is the one Stripe reports such charges against. Unset, those
-	// charges' invoices wait.
+	// CustomChargePricing isn't used any more: it priced charges staff added
+	// without a catalog item, and charges have been removed. It's still
+	// accepted, so a configuration that sets it keeps loading.
+	//
+	// Deprecated: remove it from the configuration.
 	CustomChargePricing string `json:"customChargePricing,omitempty"`
 }
 
@@ -120,6 +121,31 @@ type OpenMeterConfig struct {
 	// runs with authentication disabled. In production a real token (from
 	// external-secrets) should always be set.
 	APISecret string `json:"apiSecret,omitempty"`
+
+	// NewAccounts is who invoices an account that has never had an OpenMeter
+	// subscription: OpenMeter, the default, which subscribes it to its
+	// Offer's plan, or Billing, which builds its invoices itself, so
+	// OpenMeter only meters its usage. An account that has had one, even
+	// if it's ended, stays OpenMeter's until billing switches it. Set Billing only where billing's
+	// invoiceRun is On, or new accounts aren't invoiced at all.
+	NewAccounts AccountInvoicer `json:"newAccounts,omitempty"`
+}
+
+// AccountInvoicer is who invoices an account. See OpenMeterConfig.NewAccounts.
+type AccountInvoicer string
+
+const (
+	AccountInvoicerOpenMeter AccountInvoicer = "OpenMeter"
+	AccountInvoicerBilling   AccountInvoicer = "Billing"
+)
+
+// Validate refuses a value that isn't one of the two.
+func (a AccountInvoicer) Validate() error {
+	switch a {
+	case "", AccountInvoicerOpenMeter, AccountInvoicerBilling:
+		return nil
+	}
+	return fmt.Errorf("openMeter.newAccounts must be %s or %s, not %q", AccountInvoicerOpenMeter, AccountInvoicerBilling, a)
 }
 
 // RestConfig returns the *rest.Config used to connect to the Milo control plane.

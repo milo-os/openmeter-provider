@@ -19,6 +19,7 @@ import (
 	om "github.com/openmeterio/openmeter/api/client/go"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 
 	"go.miloapis.com/openmeter-provider/internal/stripe"
 )
@@ -67,6 +68,9 @@ func (r *BillingAccountReconciler) listStripeInvoices(
 //     left until they are finalized.
 //   - Every Stripe invoice with a Milo Invoice is given the Milo Invoice's
 //     name in its metadata (StripeMetadataMiloInvoice).
+//   - An invoice billing built is left alone: billing created its Milo
+//     Invoice, and stripe-provider wrote it to Stripe through a
+//     StripeInvoice whose source is Billing, and keeps that Invoice's status.
 //
 // invoices are OpenMeter's, to tell its Stripe invoices apart, and
 // stripeOnly the existing projections of invoices created in Stripe, by
@@ -79,6 +83,13 @@ func (r *BillingAccountReconciler) reconcileStripeInvoices(
 	stripeOnly map[string]*billingv1alpha1.Invoice,
 ) []error {
 	createdByOpenMeter := openMeterCreated(invoices)
+	var errs []error
+	writtenForBilling, err := r.billingWrittenStripeInvoices(ctx, account.Namespace)
+	if err != nil {
+		// Without it a billing invoice could be projected a second time, so
+		// nothing new is projected this pass; names are still written.
+		errs = append(errs, err)
+	}
 
 	// Oldest first, as for OpenMeter's invoices.
 	sorted := append([]stripe.Invoice(nil), stripeInvoices...)
@@ -89,12 +100,11 @@ func (r *BillingAccountReconciler) reconcileStripeInvoices(
 		return sorted[i].ID < sorted[j].ID
 	})
 
-	var errs []error
 	listed := make(map[string]bool, len(sorted))
 	for i := range sorted {
 		inv := &sorted[i]
 		listed[inv.ID] = true
-		if createdByOpenMeter(inv) {
+		if createdByOpenMeter(inv) || writtenForBilling[inv.ID] || (writtenForBilling == nil && stripeOnly[inv.ID] == nil) {
 			continue
 		}
 		if _, ok := stripeInvoicePhase(inv, time.Now()); !ok {
@@ -121,6 +131,32 @@ func (r *BillingAccountReconciler) reconcileStripeInvoices(
 
 	r.writeMiloInvoiceNames(ctx, account, sorted)
 	return errs
+}
+
+// stripeInvoiceSourceBilling is stripe-provider's StripeInvoice source for
+// an invoice billing built.
+const stripeInvoiceSourceBilling stripev1alpha1.StripeInvoiceSourceSystem = "Billing"
+
+// billingWrittenStripeInvoices is the ids of the Stripe invoices
+// stripe-provider wrote for invoices billing built, in namespace: those of
+// its StripeInvoices whose source is Billing. A revision staff make of one
+// is another Stripe invoice, so it's still projected.
+func (r *BillingAccountReconciler) billingWrittenStripeInvoices(ctx context.Context, namespace string) (map[string]bool, error) {
+	var list stripev1alpha1.StripeInvoiceList
+	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		if apimeta.IsNoMatchError(err) {
+			// stripe-provider isn't installed, so it wrote nothing.
+			return map[string]bool{}, nil
+		}
+		return nil, fmt.Errorf("list StripeInvoices: %w", err)
+	}
+	out := map[string]bool{}
+	for _, si := range list.Items {
+		if si.Spec.Source != nil && si.Spec.Source.System == stripeInvoiceSourceBilling && si.Status.InvoiceID != "" {
+			out[si.Status.InvoiceID] = true
+		}
+	}
+	return out, nil
 }
 
 // openMeterCreated reports whether a Stripe invoice is one OpenMeter
@@ -245,9 +281,7 @@ func (r *BillingAccountReconciler) patchStripeInvoiceStatus(
 	if refreshLink {
 		annotations[InvoiceDocumentFetchedAtAnnotation] = now.UTC().Format(time.RFC3339)
 	}
-	// An invoice created in Stripe has no StripeInvoice, so its failed
-	// attempts are read from Stripe.
-	attemptEvent, attempts := r.paymentAttemptEvent(ctx, obj, inv, nil)
+	attemptEvent, attempts := r.paymentAttemptEvent(ctx, obj, inv)
 	if attempts != "" {
 		annotations[PaymentAttemptsReportedAnnotation] = attempts
 	}
@@ -307,7 +341,6 @@ func projectStripeInvoiceStatus(obj *billingv1alpha1.Invoice, account *billingv1
 		}
 		obj.Status.PaidAt = &metav1.Time{Time: paidAt}
 	}
-	projectStripeInvoiceDetail(&obj.Status, inv)
 
 	ready := metav1.Condition{
 		Type:               billingv1alpha1.InvoiceConditionReady,

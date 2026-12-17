@@ -292,7 +292,7 @@ func TestBalanceChanges_EveryStripeType(t *testing.T) {
 			}
 			c := got[0]
 			// The amount keeps Stripe's sign, which is the ledger's.
-			if string(c.Kind) != want || c.ID != "cbtxn_1" || c.Amount != "-12.50" || !c.Time.Equal(now) || c.Description != "Why" {
+			if string(c.Kind) != want || c.ID != "cbtxn_1" || c.Amount != "-12.50" || !c.Time.Equal(now) {
 				t.Errorf("change = %+v, want a %s of -12.50", c, want)
 			}
 			// Only an overpayment names the invoice it came from.
@@ -352,8 +352,8 @@ func TestGet_CustomerBalance(t *testing.T) {
 			t.Errorf("balance %s, customerBalance %s, mismatch %q, adjusted %s", s.Balance, s.CustomerBalance, s.BalanceMismatch, s.Totals.Adjusted)
 		}
 		if len(s.Entries) != 2 || s.Entries[0].Type != usagev1alpha1.LedgerEntryBalanceAdjustment || s.Entries[0].Amount != "-40.00" ||
-			s.Entries[0].InvoiceRef != nil || s.Entries[0].Source == nil || s.Entries[0].Source.Description != "Goodwill credit" {
-			t.Errorf("entries = %+v, want the credit, then the invoice", s.Entries)
+			s.Entries[0].InvoiceRef != nil || s.Entries[0].Source == nil || s.Entries[0].Source.Description != "" {
+			t.Errorf("entries = %+v, want the credit without staff's note, then the invoice", s.Entries)
 		}
 	})
 
@@ -372,6 +372,25 @@ func TestGet_CustomerBalance(t *testing.T) {
 			if s := obj.(*usagev1alpha1.BillingAccountLedger).Status; s.CustomerBalance != "" || s.Balance != "60.00" || s.BalanceMismatch != "15.00" {
 				t.Errorf("%s: customerBalance %q, balance %s, mismatch %q", name, s.CustomerBalance, s.Balance, s.BalanceMismatch)
 			}
+		}
+	})
+
+	// Account credit an invoice used goes through the balance in Stripe, and
+	// is the invoice's Credit entry and nothing else.
+	t.Run("account credit", func(t *testing.T) {
+		used := invoice("organization-acme", "main", "main-1", "60.00")
+		used.Status.AmountDue, used.Status.CreditsApplied = "20.00", "40.00"
+		given := transaction("cbtxn_given", "adjustment", "-45.00", now.AddDate(0, -1, 0))
+		takenBack := transaction("cbtxn_back", "adjustment", "5.00", now.AddDate(0, -1, 0))
+		given.AccountCredit, takenBack.AccountCredit = true, true
+		r, _ := newREST(t, main, used, stripeCustomer(main, "0.00", given, transaction("cbtxn_used", "applied_to_invoice", "40.00", now.AddDate(0, -1, 0)), takenBack))
+		obj, err := r.Get(in("organization-acme", "acme"), "main", &metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if s := obj.(*usagev1alpha1.BillingAccountLedger).Status; s.Balance != "20.00" || s.BalanceMismatch != "" ||
+			len(s.Entries) != 2 || s.Entries[1].Type != usagev1alpha1.LedgerEntryCredit || s.Entries[1].Amount != "-40.00" {
+			t.Errorf("balance %s, mismatch %q, entries %+v; want the invoice and one credit of 40.00", s.Balance, s.BalanceMismatch, s.Entries)
 		}
 	})
 

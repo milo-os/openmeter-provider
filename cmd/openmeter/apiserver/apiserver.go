@@ -198,6 +198,7 @@ func (o *Options) Config(serverConfig *config.OpenMeterProviderOperator) (*usage
 				// cache and never from Milo on a request.
 				&billingv1alpha1.Invoice{},
 				&billingv1alpha1.MeterDefinition{},
+				&billingv1alpha1.Offer{},
 				project,
 				// stripe-provider reports the balance Stripe holds for the
 				// account's customer here.

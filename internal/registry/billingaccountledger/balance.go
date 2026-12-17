@@ -41,6 +41,9 @@ type customerBalance struct {
 //   - credit_note: a credit note credited to the balance. The credit note
 //     is on its invoice.
 //
+// Account credit stripe-provider moved for an invoice to use is left out too,
+// whatever its type: the invoice's creditsApplied counts it.
+//
 // invoice_overpaid is an Overpayment. Every other type is an Adjustment:
 // adjustment, initial and migration, which staff or an import made, and
 // any type Stripe adds later, so that money it moves is never left out.
@@ -64,15 +67,14 @@ var signedAmount = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
 func balanceChanges(transactions []stripev1alpha1.StripeCustomerBalanceTransaction, invoiceNames map[string]string) []ledger.BalanceChange {
 	var out []ledger.BalanceChange
 	for _, t := range transactions {
-		if countedByInvoices[t.Type] || !signedAmount.MatchString(t.Amount) || t.Time.IsZero() {
+		if t.AccountCredit || countedByInvoices[t.Type] || !signedAmount.MatchString(t.Amount) || t.Time.IsZero() {
 			continue
 		}
 		change := ledger.BalanceChange{
-			ID:          t.ID,
-			Kind:        ledger.BalanceChangeAdjustment,
-			Time:        t.Time.Time,
-			Amount:      t.Amount,
-			Description: t.Description,
+			ID:     t.ID,
+			Kind:   ledger.BalanceChangeAdjustment,
+			Time:   t.Time.Time,
+			Amount: t.Amount,
 		}
 		if t.Type == overpaymentType {
 			change.Kind = ledger.BalanceChangeOverpayment
@@ -85,7 +87,8 @@ func balanceChanges(transactions []stripev1alpha1.StripeCustomerBalanceTransacti
 
 // stripeInvoiceNames are the names of invoices by the id of the Stripe
 // invoice each was projected from, which the controller keeps in an
-// annotation.
+// annotation. An invoice billing built has no annotation, so an overpayment
+// of one names no invoice.
 func stripeInvoiceNames(invoices []billingv1alpha1.Invoice) map[string]string {
 	names := map[string]string{}
 	for i := range invoices {

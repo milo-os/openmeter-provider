@@ -68,8 +68,8 @@ func init() {
 
 // ExtraConfig is what the usage server needs beyond the generic API server.
 type ExtraConfig struct {
-	// MiloCache reads BillingAccounts, Invoices, MeterDefinitions, Projects
-	// and StripeCustomers from Milo. It is started by the server.
+	// MiloCache reads BillingAccounts, Invoices, MeterDefinitions, Offers,
+	// Projects and StripeCustomers from Milo. It is started by the server.
 	MiloCache cache.Cache
 	// MiloObjects are the kinds MiloCache must have synced before the server
 	// is ready.

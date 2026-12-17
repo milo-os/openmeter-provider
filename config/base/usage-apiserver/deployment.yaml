@@ -5,7 +5,7 @@
 # and authorizing the caller, so it is never exposed outside the cluster.
 #
 # It stores nothing (no etcd). It reads BillingAccounts, Invoices,
-# MeterDefinitions, Projects and StripeCustomers from Milo through the same
+# MeterDefinitions, Offers, Projects and StripeCustomers from Milo through the same
 # server config and Milo kubeconfig as the controller manager
 # (components/milo-integration wires them, plus the Milo kubeconfig used to
 # delegate authentication and authorization).

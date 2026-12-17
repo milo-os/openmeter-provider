@@ -131,6 +131,9 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 			}
 
 			if serverConfig.OpenMeter != nil {
+				if err := serverConfig.OpenMeter.NewAccounts.Validate(); err != nil {
+					return err
+				}
 				openMeterClient, err := openmeter.NewClient(
 					serverConfig.OpenMeter.ServerURL,
 					serverConfig.OpenMeter.APISecret,
@@ -166,23 +169,19 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 					return fmt.Errorf("creating Offer controller: %w", err)
 				}
 				if err = (&controller.BillingEntitlementReconciler{
-					OpenMeterClient: openMeterClient,
+					OpenMeterClient:            openMeterClient,
+					BillingInvoicesNewAccounts: serverConfig.OpenMeter.NewAccounts == config.AccountInvoicerBilling,
 				}).SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating BillingEntitlement controller: %w", err)
 				}
 				invoiceRequests := &controller.InvoiceRequestReconciler{
 					OpenMeterClient: openMeterClient,
 				}
-				if invoiceWriter != nil {
-					invoiceRequests.CustomChargePricing = invoiceWriter.CustomChargePricing
-				}
 				if err = invoiceRequests.SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating InvoiceRequest controller: %w", err)
 				}
-				if err = (&controller.ChargeReconciler{
-					OpenMeterClient: openMeterClient,
-				}).SetupWithManager(mgr); err != nil {
-					return fmt.Errorf("creating Charge controller: %w", err)
+				if err = (&controller.ChargeReleaseReconciler{}).SetupWithManager(mgr); err != nil {
+					return fmt.Errorf("creating charge release controller: %w", err)
 				}
 				if err := controller.AddIndexers(ctx, mgr.GetFieldIndexer()); err != nil {
 					return fmt.Errorf("adding indexers: %w", err)
@@ -242,7 +241,7 @@ func newInvoiceWriter(cfg *config.InvoiceWriterConfig) (*controller.InvoiceWrite
 	if cfg == nil {
 		return nil, nil
 	}
-	w := &controller.InvoiceWriter{AppName: cfg.App(), CustomChargePricing: cfg.CustomChargePricing}
+	w := &controller.InvoiceWriter{AppName: cfg.App()}
 	if cfg.AccountSelector != nil {
 		selector, err := metav1.LabelSelectorAsSelector(cfg.AccountSelector)
 		if err != nil {

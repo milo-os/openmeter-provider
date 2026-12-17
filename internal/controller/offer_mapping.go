@@ -87,6 +87,9 @@ type offerMapping struct {
 	// CardTaxCodes maps each rate card key with its own tax to its Stripe
 	// tax code.
 	CardTaxCodes map[string]string
+	// usagePrices is the Offer line and rate of each usage rate card, in
+	// rate card order.
+	usagePrices []usagePriceSource
 }
 
 // setTaxCodeIDs points each taxed rate card at its OpenMeter tax code, given
@@ -167,13 +170,14 @@ func buildOfferMapping(offer *billingv1alpha1.Offer, meters map[string]meterInfo
 		cardFeatures:  map[string]string{},
 		cardTaxCodes:  map[string]string{},
 	}
-	for _, sp := range offer.Spec.ServicePricings {
+	feeKeys := flatFeeKeys(offer.Spec.ServicePricings)
+	for i, sp := range offer.Spec.ServicePricings {
 		var err error
 		switch sp.Spec.ChargeType {
 		case billingv1alpha1.ChargeTypeUsage:
 			err = b.addUsage(sp)
 		case billingv1alpha1.ChargeTypeOneTime, billingv1alpha1.ChargeTypeRecurring:
-			err = b.addFlatFee(sp)
+			err = b.addFlatFee(sp, feeKeys[i])
 		default:
 			// ServicePricingSpec.chargeType is enum validated, so this is
 			// only reachable for a snapshot written by a newer API version.
@@ -204,6 +208,7 @@ func buildOfferMapping(offer *billingv1alpha1.Offer, meters map[string]meterInfo
 		CardFeatures: b.cardFeatures,
 		TaxCodes:     b.taxCodes,
 		CardTaxCodes: b.cardTaxCodes,
+		usagePrices:  b.usagePrices,
 	}, nil
 }
 
@@ -229,6 +234,17 @@ type mappingBuilder struct {
 
 	// pricedMetrics maps each metric to the usage pricing that bills it.
 	pricedMetrics map[string]string
+
+	// usagePrices records, for each usage rate card in order, the Offer
+	// line and rate it came from.
+	usagePrices []usagePriceSource
+}
+
+// usagePriceSource is the Offer line and rate a usage rate card prices.
+type usagePriceSource struct {
+	cardKey string
+	pricing billingv1alpha1.ServicePricingSnapshot
+	match   *billingv1alpha1.DimensionMatch
 }
 
 func (b *mappingBuilder) claimRateCardKey(key, pricing string) error {
@@ -362,6 +378,7 @@ func (b *mappingBuilder) addUsage(sp billingv1alpha1.ServicePricingSnapshot) err
 			return err
 		}
 		b.cardFeatures[feature.Key] = feature.Key
+		b.usagePrices = append(b.usagePrices, usagePriceSource{cardKey: feature.Key, pricing: sp, match: rate.Match})
 		b.taxRateCard(feature.Key, sp)
 		b.rateCards = append(b.rateCards, omv3.BillingRateCard{
 			Key:            feature.Key,
@@ -471,7 +488,7 @@ func unitConversion(sp billingv1alpha1.ServicePricingSnapshot) (*omv3.BillingUni
 // pricing's interval, in advance or in arrears as its snapshot's
 // billingTiming says (in advance without one: see feeInArrears). The plan bills monthly, which divides both longer cadences, as
 // OpenMeter requires.
-func (b *mappingBuilder) addFlatFee(sp billingv1alpha1.ServicePricingSnapshot) error {
+func (b *mappingBuilder) addFlatFee(sp billingv1alpha1.ServicePricingSnapshot, key string) error {
 	if sp.Spec.Amount == "" {
 		return invalidOffer("service pricing %q: %s pricing has no amount", sp.Name, sp.Spec.ChargeType)
 	}
@@ -482,7 +499,6 @@ func (b *mappingBuilder) addFlatFee(sp billingv1alpha1.ServicePricingSnapshot) e
 	if err != nil {
 		return err
 	}
-	key := flatFeeKey(sp)
 	name := feeName(sp)
 	amount, err := openmeter.MultiplyAmount(sp.Spec.Amount, feeQuantity(sp))
 	if err != nil {
@@ -546,10 +562,27 @@ func (b *mappingBuilder) taxRateCard(key string, sp billingv1alpha1.ServicePrici
 	}
 }
 
-// flatFeeKey is a fee's rate card key, which is also its subscription
-// item's key.
-func flatFeeKey(sp billingv1alpha1.ServicePricingSnapshot) string {
-	return boundedKey(sanitizeKeyPart(sp.Name), "flat_fee", sp.Name)
+// flatFeeKeys is the rate card key of each of an Offer's fees, by its place
+// in pricings. It's also the fee's subscription item's key, so it can't
+// change for a fee that's already on one: that's its pricing's name. A
+// pricing can be on an Offer more than once, such as at two locations. Each
+// line at a location, and any after the first of the same pricing, is keyed
+// by its own service key instead.
+func flatFeeKeys(pricings []billingv1alpha1.ServicePricingSnapshot) map[int]string {
+	keys := map[int]string{}
+	seen := map[string]bool{}
+	for i, sp := range pricings {
+		if sp.Spec.ChargeType == billingv1alpha1.ChargeTypeUsage {
+			continue
+		}
+		identity := sp.Name
+		if sp.Location != "" || seen[sp.Name] {
+			identity = serviceKey(sp)
+		}
+		seen[sp.Name] = true
+		keys[i] = boundedKey(sanitizeKeyPart(identity), "flat_fee", identity)
+	}
+	return keys
 }
 
 // feeEndsAt is when a Recurring fee charged for periods intervals from
@@ -614,11 +647,12 @@ func nextBillingDate(t time.Time, invoiceDay int, interval billingv1alpha1.Charg
 func feeEnds(offer *billingv1alpha1.Offer, startsAt time.Time, invoiceDay int) ([]openmeter.FeeEnd, map[string]string) {
 	var ends []openmeter.FeeEnd
 	names := map[string]string{}
-	for _, sp := range offer.Spec.ServicePricings {
+	keys := flatFeeKeys(offer.Spec.ServicePricings)
+	for i, sp := range offer.Spec.ServicePricings {
 		if sp.Spec.ChargeType != billingv1alpha1.ChargeTypeRecurring || sp.Periods <= 0 {
 			continue
 		}
-		key := flatFeeKey(sp)
+		key := keys[i]
 		from := startsAt
 		if invoiceDay > 0 {
 			from = nextBillingDate(startsAt, invoiceDay, sp.Spec.Interval)

@@ -556,7 +556,7 @@ func TestServer_BillingAccountLedgerWithCreditsRefundsAndDisputes(t *testing.T) 
 			bySource[string(e.Type)+" "+e.Source.ID] = e
 		}
 	}
-	if e := bySource["BalanceAdjustment cbtxn_1"]; e.InvoiceRef != nil || e.Source.Description != "Goodwill credit" {
+	if e := bySource["BalanceAdjustment cbtxn_1"]; e.InvoiceRef != nil || e.Source.Description != "" {
 		t.Errorf("adjustment = %+v (source %+v)", e, e.Source)
 	}
 	if e := bySource["CreditNote cn_1"]; e.Source.Number != "ACME-a-CN-01" || e.Source.Reason != "RequestedByCustomer" || e.Source.Description != "Two days of downtime" {

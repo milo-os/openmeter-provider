@@ -1255,6 +1255,21 @@ func TestBillingEntitlement_ContractStartedLate(t *testing.T) {
 		}
 	})
 
+	t.Run("left to staff when the contract charges one price at two locations", func(t *testing.T) {
+		two := offer.DeepCopy()
+		fee := *two.Spec.ServicePricings[0].DeepCopy()
+		fee.Location, fee.Key = "chi-1", "metal-fee-chi-1"
+		two.Spec.ServicePricings = append(two.Spec.ServicePricings, fee)
+		r, omc, rec := newEntitlementReconciler(t, contract(), testAccount(), two)
+		r.Now = func() time.Time { return now }
+		omc.ensureFn = subscribed
+		omc.feeLines = []openmeter.FeeLineRef{feeLine(om.InvoiceStatusGathering)}
+		reconcileEntitlement(t, r, testBEName)
+		if len(omc.catchUps) != 0 || !hasEventPrefix(rec, "Warning "+EventReasonContractCatchUpSeparate) {
+			t.Errorf("catch-ups %v; want none, and a warning to charge them by hand", omc.catchUps)
+		}
+	})
+
 	t.Run("on time", func(t *testing.T) {
 		be := contract()
 		be.Spec.Contract.StartsAt = metav1.NewTime(now.Truncate(time.Hour))

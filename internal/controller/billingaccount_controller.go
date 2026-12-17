@@ -318,11 +318,6 @@ type BillingAccountReconciler struct {
 	// per-reconcile logger with account/namespace/customerKey values.
 	Log logr.Logger
 
-	// stripeInvoicesServed is set when stripe-provider's StripeInvoice is
-	// served, so invoices the invoice writer made keep their detail when
-	// the writer is turned off (see readsStripeInvoices).
-	stripeInvoicesServed bool
-
 	// notices de-duplicates per-account events for conditions that persist
 	// across reconciles (StripeCustomerMissing, StripeAppNotConfigured) and
 	// records the last synced fingerprint behind
@@ -728,7 +723,6 @@ func (r *BillingAccountReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	sigvk := stripev1alpha1.GroupVersion.WithKind("StripeInvoice")
 	switch _, err := mgr.GetRESTMapper().RESTMapping(sigvk.GroupKind(), sigvk.Version); {
 	case err == nil:
-		r.stripeInvoicesServed = true
 		b = b.Watches(&stripev1alpha1.StripeInvoice{}, handler.EnqueueRequestsFromMapFunc(mapStripeInvoiceToAccount))
 	case !apimeta.IsNoMatchError(err):
 		return fmt.Errorf("look up %s: %w", sigvk, err)
@@ -736,20 +730,6 @@ func (r *BillingAccountReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("invoiceWriter is set, but stripe-provider's %s API isn't served", sigvk)
 	}
 
-	// A charge invoiced now has OpenMeter make its invoice at once, and the
-	// invoice writer should pick it up straight away rather than at the
-	// account's next syncedRequeueAfter. Watched only where billing serves
-	// Charge, as the charge controller is.
-	if r.InvoiceWriter != nil {
-		cgvk := billingv1alpha1.GroupVersion.WithKind("Charge")
-		switch _, err := mgr.GetRESTMapper().RESTMapping(cgvk.GroupKind(), cgvk.Version); {
-		case err == nil:
-			b = b.Watches(&billingv1alpha1.Charge{}, handler.EnqueueRequestsFromMapFunc(mapChargeToAccount),
-				builder.WithPredicates(chargeInvoicedNowPredicate()))
-		case !apimeta.IsNoMatchError(err):
-			return fmt.Errorf("look up %s: %w", cgvk, err)
-		}
-	}
 	return b.Complete(r)
 }
 

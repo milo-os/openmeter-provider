@@ -4,8 +4,7 @@ OpenMeter works out each invoice: its lines, usage, discounts and periods.
 On its own, its Stripe app then writes the invoice to Stripe. For an
 account on the invoice writer, stripe-provider writes it instead, line by
 line, through a `StripeInvoice`. Each line is the pricing's own Stripe
-Product, has its own tax code, service period and discount, and staff
-charges carry their notes.
+Product, and has its own tax code, service period and discount.
 
 stripe-provider's side is in
 [`docs/architecture/invoicing.md`](https://github.com/milo-os/stripe-provider/blob/main/docs/architecture/invoicing.md).
@@ -16,8 +15,6 @@ This is openmeter-provider's side.
 - [An Invoice, Step by Step](#an-invoice-step-by-step)
 - [Lines](#lines)
 - [Payment](#payment)
-- [Invoice Detail](#invoice-detail)
-- [The Account Ledger](#the-account-ledger)
 - [When an Invoice Is Held](#when-an-invoice-is-held)
 - [What Stays the Same](#what-stays-the-same)
 - [Limits](#limits)
@@ -30,9 +27,6 @@ invoiceWriter:
   accountSelector:
     matchLabels:
       billing.miloapis.com/invoice-writer: "true"
-  # The ServicePricing a charge staff add without a catalog item is billed
-  # under, and a charge draft's preview prices such a line under.
-  customChargePricing: custom-charge
   # appName: Datum invoice writer
 ```
 
@@ -58,9 +52,9 @@ invoiced moves with it. Invoices already cut, draft or issued, stay on the
 app they were cut with, and the writer leaves them alone.
 
 Once the account's customer is on the new profile, the provider sets the
-account's `InvoiceWriterReady` condition to True. billing only accepts
-charges from staff on accounts where it is. An account moved back gets
-`InvoiceWriterReady=False`.
+account's `InvoiceWriterReady` condition to True. billing only takes
+separate invoices from staff for accounts where it is. An account moved back
+gets `InvoiceWriterReady=False`.
 
 ### Accounts That Can't Pay
 
@@ -92,9 +86,7 @@ and migrations still go through, as they did under the Stripe app.
 With both hooks on, an OpenMeter invoice stops twice on its way to being
 issued. The provider lists a covered account's invoices in either stop on
 every reconcile. That is every minute while one is waiting, and again
-whenever stripe-provider updates one of the account's `StripeInvoice`s or
-one of its charges goes on an invoice now, so a charge's invoice is picked
-up as soon as OpenMeter makes it.
+whenever stripe-provider updates one of the account's `StripeInvoice`s.
 
 | OpenMeter | The provider | stripe-provider |
 |---|---|---|
@@ -124,18 +116,9 @@ per billed tier of usage.
 | `tax.code` | The detailed line's Stripe tax code, else its line's |
 | `discountPercent` | The rate card's percentage discount. OpenMeter records it on each detailed line as an amount discount with reason `ratecard_percentage`. A maximum-spend discount, or two different percentages on one line, holds the invoice. |
 
-A charge staff added becomes one line from its `Charge`, as billing's
-[staff charges design](https://github.com/milo-os/billing/blob/main/docs/enhancements/staff-charges.md#from-charge-to-stripe-line)
-describes:
-- its description, quantity, unit price, tax, discount and note;
-- its pricing, or `customChargePricing` for a charge with no catalog item;
-- its namespace/name, UID and who added it, and its `pricingUnit` as
-  `datum_pricing_unit` when set, in the line's metadata. None of these is
-  printed.
-
-The line's amount is the charge's quantity × unit price, rounded to the
-cent half away from zero, as billing rounds it. A unit price can have up to
-12 decimal places: 192 × 26.480729 bills 5084.30.
+Lines staff add go on the invoices billing builds, not on OpenMeter's. A
+line left over from a `Charge` (`datum_charge`), which billing has removed,
+can't be built and holds its invoice.
 
 A contract the account moved onto after it started has a catch-up line per
 recurring fee (`datum_contract_catch_up`): the days from the contract's start
@@ -148,35 +131,9 @@ so the catch-up is due, and invoiced, with the fee's first period:
   line for the fee from the contract's start, 1 × the two amounts together.
 - Otherwise the catch-up is a line of its own under the fee's pricing, its
   amount before the fee's discount (`datum_amount_before_discount`) with the
-  discount (`datum_discount_percent`) put back, as for a charge. Folding a
+  discount (`datum_discount_percent`) put back. Folding a
   discounted line could round its discount a cent away from OpenMeter's
   total, which holds the invoice.
-
-### Due Date
-
-A charge invoiced now can set `spec.daysUntilDue`, its own due date in
-place of the account's payment-terms net days. When charges on a real
-invoice (`purpose: Invoice`, never a preview) set it, the provider puts it
-on the `StripeInvoice` as `spec.daysUntilDue`, and stripe-provider gives
-the sent invoice that many days to pay. With none set it's left out, and
-the account's net days apply.
-
-Every line on the invoice has to agree. Billing has the charges invoiced
-together give the same days, and only lets a charge invoiced now, on an
-invoice of its own, set them. If the lines still disagree (two charges with
-different days, or a charge with its own days beside lines due by the
-account's payment terms), the provider doesn't pick one: choosing either
-would ask the customer to pay some lines earlier, or later, than staff set.
-The invoice is held, unwritten or unfinalized, with an event naming each
-line's due date, until the charges are corrected.
-
-The days are written with the lines, before the invoice is marked to
-finalize. A change to them afterwards holds the invoice, as a change to
-its lines does.
-
-Before telling OpenMeter the draft is written, the provider checks Stripe's
-subtotal less discounts against OpenMeter's amount less discounts. Tax
-isn't compared: Custom Invoicing works out none, and Stripe Tax does.
 
 ## Payment
 
@@ -200,221 +157,17 @@ The projected `Invoice` takes its total from Stripe once the invoice is
 issued there. OpenMeter's total leaves out tax for these invoices. Amounts
 paid and due, the due date, number and link come from Stripe, as before.
 
-## Invoice Detail
-
-Billing's
-[invoice detail and ledger design](https://github.com/milo-os/billing/blob/main/docs/enhancements/invoice-detail-and-ledger.md)
-adds an invoice's dates, amounts, lines, tax, payments, credit notes,
-refunds and chargebacks to `Invoice.status`. For an invoice the writer made, all of it comes from the
-invoice's `StripeInvoice`, which stripe-provider keeps current with Stripe.
-The provider reads the account's `StripeInvoice`s once per reconcile, from
-its cache, and calls Stripe for none of this.
-
-| `Invoice.status` | From the `StripeInvoice` |
-|---|---|
-| `issuedAt` | `status.finalizedAt` |
-| `voidedAt`, `voidReason` | `status.voidedAt` and `Voided` when `status.state` is `Void`; `status.markedUncollectibleAt` and `Uncollectible` when it's `Uncollectible`. Both are set only while the invoice's phase is `Void`, and cleared if a written-off invoice is paid after all. |
-| `subtotal`, `discount`, `tax` | `status.subtotal`, `status.discount`, `status.tax` |
-| `total` | `status.total`, which is the same number the provider reads from Stripe itself |
-| `startingBalance` | `status.startingBalance`, left unset when it's zero |
-| `taxes[]` | `status.taxes[]`. Stripe's `taxabilityReason` becomes billing's `reason` through one table, `invoiceTaxReasons`. A reason that isn't in the table is `Unknown`. |
-| `payments[]` | `status.payments[]`, oldest first, each with its `reference` |
-| `creditNotes[]` | `status.creditNotes[]`, voided ones included |
-| `refunds[]` | `status.refunds[]`, with the `paymentId` and `creditNoteId` each belongs to |
-| `disputes[]` | `status.disputes[]`: chargebacks, and inquiries that may become one |
-| `lines[]` | `spec.lines[]`, in order, each joined with the `status.lines[]` entry that has the same key |
-
-A value billing's schema would refuse, such as a country that isn't two
-letters, is left off instead of written. One bad value must not stop the
-invoice's phase and amounts from being saved.
-
-### Lines
-
-| `InvoiceLine` | From |
-|---|---|
-| `key`, `description`, `quantity`, `unitAmount` | The spec line |
-| `period` | The spec line's. Left off when it's an instant, as for a charge with no service period. |
-| `amount` | The status line's `amount` less its `discount`. A `StripeInvoice` line's amount is before discounts and tax, in spec and in status. Billing's is after discounts and before tax. |
-| `discount`, `tax` | The status line |
-| `taxCode` | The status line's `taxCode`, else the spec line's own `tax.code`. stripe-provider records the code when it writes the line, so an invoice finalized before it did has only the lines' own overrides. |
-| `source` | See below |
-
-Lines are all or nothing. If Stripe's amounts for any line are missing, the
-lines already on the `Invoice` stay as they are.
-
-A line's `source` says what it bills. It's worked out from what the writer
-had when it built the line, and nothing is added to the line for it. A
-line's metadata goes to Stripe, and a finalized `StripeInvoice`'s lines
-can't change.
-
-| `source.type` | How it's known | `servicePricingRef` | `chargeRef` |
-|---|---|---|---|
-| `Charge` | The line's metadata names its `Charge` (`charge: <namespace>/<name>`), which the writer sets on every charge line. | The line's pricing, unless it's `customChargePricing`, which stands in for a charge with no pricing. | The `Charge`, when it's in the invoice's namespace |
-| `Fee` | The line's metadata names the OpenMeter line it came from (`om_line`), and that line's rate card has a flat price. The Offer mapping gives a `OneTime` or `Recurring` pricing a flat price. | The line's pricing | |
-| `Usage` | The same OpenMeter line has any other price (unit, tiered), or no price and a feature. The Offer mapping gives a `Usage` pricing a unit or tiered price on a feature. | The line's pricing | |
-
-The OpenMeter line is read from the invoice list the projection already
-makes. A line whose OpenMeter line isn't on the invoice gets no `source`.
-
-### Payments
-
-stripe-provider lists one entry per Stripe invoice payment. A charge that
-fails and then succeeds on a retry is one entry that goes from `Failed` to
-`Succeeded`. Two entries are two payments, such as an invoice paid in two
-parts.
-
-`method.paymentMethodRef` names the account's `PaymentMethod` when the
-payment's Stripe payment method is the one behind it. The link is the
-`StripePaymentMethod`: `spec.paymentMethodRef` names the `PaymentMethod`
-and `status.stripePaymentMethodId` the Stripe payment method. The provider
-lists the namespace's `PaymentMethod`s and `StripePaymentMethod`s once per
-reconcile, from its cache, and only when a payment names a Stripe payment
-method. A bank transfer, an out-of-band payment, or a card the account has
-since removed has no reference.
-
-`reference` is what the payer quoted: the reference on the bank transfer
-that funded a `BankTransfer` payment, or the one staff gave when they
-recorded an `OutOfBand` payment. Finance matches it to a bank statement.
-
-### Credit Notes, Refunds and Chargebacks
-
-These are copied as stripe-provider reports them. It uses billing's own
-words for a status and a reason, so nothing is translated. A reason billing
-doesn't have becomes `Other`.
-
-- A credit note keeps its `number`, `amount`, `reason` and `memo`. A voided
-  one stays listed, with `voidedAt`, because the ledger takes it off again.
-- A refund names its payment and, when it came with one, its credit note.
-  A refund with no `creditNoteId` leaves the invoice charged in full in
-  Stripe. Billing's ledger then takes the refund off the invoice itself.
-- A credit note settled outside Stripe is listed by stripe-provider as a
-  refund with that credit note's id, so the money that left shows.
-- A dispute's `reason` is the bank's, in Stripe's words. It's a display
-  string.
-
-None of these changes the invoice's phase or `amountPaid`. Stripe still has
-a refunded invoice as paid, and so does the `Invoice`. None of them records
-an activity event of its own.
-
-### Invoices the Writer Didn't Make
-
-An invoice written by OpenMeter's Stripe app, or created in Stripe by
-staff, has no `StripeInvoice`. It gets what's already read for it, and no
-`lines`, `taxes`, `payments`, `creditNotes`, `refunds` or `disputes`.
-Billing's ledger takes its `amountPaid` at `paidAt` as its one payment. A
-refund or a chargeback on one of these invoices isn't shown.
-
-| `Invoice.status` | An OpenMeter invoice | An invoice created in Stripe |
-|---|---|---|
-| `issuedAt` | OpenMeter's `issuedAt`, else Stripe's `finalized_at` | Stripe's `finalized_at` |
-| `voidedAt` | Stripe's `voided_at` or `marked_uncollectible_at`, else OpenMeter's `voidedAt` | Stripe's `voided_at` or `marked_uncollectible_at` |
-| `voidReason` | `Uncollectible` when OpenMeter says so, else `Voided` | `Uncollectible` when Stripe says so, else `Voided` |
-| `subtotal`, `discount` | OpenMeter's amount plus charges, and its discounts, as its total is | Stripe's total before tax plus its discounts, and its discounts |
-| `tax` | OpenMeter's, left unset when it's zero | Stripe's total less its total before tax |
-| `startingBalance` | Stripe's, left unset when it's zero | The same |
-
-Stripe's values come from the list of the customer's invoices the provider
-already reads. Nothing is fetched per invoice.
-
-### Events
-
-The `Invoice`'s activity events are recorded as before. Events for issue,
-payment, part payment, past due, void and write-off come from the change in
-`status`, and a failed attempt is counted from Stripe's `attempt_count` and
-recorded once in the `openmeter.miloapis.com/paymentAttemptsReported`
-annotation.
-
-What changes is where a failed attempt's reason comes from. When the
-`StripeInvoice`'s newest payment is `Failed`, and the `Invoice` doesn't
-hold that same failure yet, its `failureReason` is used and Stripe isn't
-asked. The provider still reads the PaymentIntent from Stripe when:
-- the invoice has no `StripeInvoice`;
-- the newest payment is `Pending`. stripe-provider reports a payment that's
-  still processing and one waiting on the card holder (3-D Secure) the same
-  way, and only the PaymentIntent tells them apart;
-- the `Invoice` already holds the failure. Either stripe-provider hasn't
-  caught up with the new attempt, or the attempt failed again without a new
-  charge.
-
-## The Account Ledger
-
-`BillingAccountLedger` (`usage.billing.miloapis.com/v1alpha1`) lists what
-changed an account's balance: invoices, payments, credit, credit notes,
-refunds, chargebacks, changes to the customer's balance, voids and
-write-offs. It also splits what's owed by how overdue it is. The usage API
-server serves it next to `UsageQuery`, read-only:
-
-```
-GET /apis/usage.billing.miloapis.com/v1alpha1/namespaces/organization-<org>/billingaccountledgers/<billing account>
-GET /apis/usage.billing.miloapis.com/v1alpha1/namespaces/organization-<org>/billingaccountledgers
-```
-
-The server lists the namespace's `Invoice`s once, from its cache, groups
-them by `spec.billingAccountRef.name`, reads the account's
-`StripeCustomer`, and returns billing's `ledger.Build` for the account, or
-for each account of the namespace. The rules are billing's, in
-`api/usage/ledger`. Nothing is stored.
-
-### The Customer's Balance
-
-Stripe holds a balance for each customer outside any invoice: credit staff
-gave, an overpayment, or an invoice too small to charge. stripe-provider
-reports it on the account's `StripeCustomer`, as `status.balance` and
-`status.balanceTransactions`. The server passes both to `ledger.Build`:
-
-- `status.balance` is the ledger's `customerBalance`, and part of its
-  balance check. It's left out when the account has no `StripeCustomer`,
-  when stripe-provider hasn't reported a balance yet, or when the
-  `StripeCustomer` belongs to an earlier account of the same name.
-- Each balance transaction becomes an entry or is left out, by Stripe's
-  type:
-
-| Stripe's type | In the ledger |
-|---|---|
-| `adjustment`, `initial`, `migration` | `BalanceAdjustment` |
-| `invoice_overpaid` | `Overpayment`, naming the `Invoice` projected from that Stripe invoice |
-| `applied_to_invoice`, `unapplied_from_invoice` | Left out. The invoice's `amountDue` already counts balance used on it. |
-| `invoice_too_small`, `invoice_too_large` | Left out. The invoice is an entry, and what Stripe couldn't charge is in the balance. |
-| `credit_note` | Left out. The credit note is on its invoice. |
-| Any other type | `BalanceAdjustment`, so money Stripe moves is never missing |
-
-Amounts keep Stripe's sign, which is the ledger's: positive adds to what
-the customer owes, negative is credit.
-
-With the balance in the check, an invoice Stripe took credit off, or one it
-carried to the next invoice, no longer shows as a `balanceMismatch`.
-stripe-provider keeps the newest 100 balance transactions, so an account
-with more than that can still show one.
-
-- A GET for a billing account that doesn't exist is `NotFound`. An account
-  with no invoices has an empty ledger.
-- A request made in an organization reads only that organization's
-  namespace. One made on the platform, which Milo only authorizes for
-  staff, reads any namespace. One made in a project is refused.
-- A list has to name a namespace, unless it's made in an organization.
-- There's no watch.
-
-Milo's side is in billing: the `ProtectedResource`, the
-`billingaccountledgers.get` and `.list` permissions on the Billing Viewer
-role, and the `DiscoveryContextPolicy` entry. The server's own identity in
-Milo needs to list and watch `invoices` and `stripecustomers`, besides the
-`billingaccounts`, `meterdefinitions` and `projects` it already reads.
-
 ## When an Invoice Is Held
 
 When the provider can't write an invoice, or won't move it on, it emits an
 `InvoiceWriterHeld` Warning event on the account saying why. It emits one
 again only if the reason changes. Causes:
 - a line whose rate card doesn't name its pricing;
-- a charge that no longer exists;
-- a charge with no catalog item, and no `customChargePricing` set;
+- a line left over from a charge, which billing has removed;
 - a discount Stripe can't express;
 - Stripe's total differing from OpenMeter's;
 - more than 250 lines;
-- lines, or its charges' due days, changed after the invoice was marked to
-  finalize;
-- a `StripeInvoice` CRD from before `spec.daysUntilDue`, which drops a
-  charge's due days: stripe-provider has to be updated first.
+- lines changed after the invoice was marked to finalize.
 
 Events expire, so each account also has two gauges to alert on, set on
 every reconcile:
@@ -436,6 +189,52 @@ every 20 seconds and fails its liveness probe once Milo has gone unanswered
 for 2 minutes, so the kubelet restarts it. The leader's Lease is on the
 local cluster, so a replica that has lost Milo would otherwise stay leader
 and write nothing.
+
+## Accounts Billing Invoices
+
+Billing is taking over building invoices from OpenMeter. When it switches
+an account, it records the account's switch date on its
+`BillingEntitlement` (`billing.miloapis.com/invoice-run-switch-date`): the
+account's next OpenMeter billing day. Before it is OpenMeter's, and from it
+is billing's.
+
+- From the moment the account switches, its subscription stops changing,
+  except to cancel it at the switch date, as for a contract's stop. Offer
+  changes, migrations and contract stops no longer reach OpenMeter.
+- OpenMeter's last invoice, on the switch date, bills the month in arrears
+  and nothing in advance, and is written by the invoice writer as usual.
+  Nothing OpenMeter billed in advance is credited.
+- After the switch date the account has no subscription and never gets one
+  again. OpenMeter only meters its usage. The entitlement's
+  `OpenMeterSubscriptionSynced` condition says `InvoicedByBilling` once
+  OpenMeter confirms no subscription ran past the switch date. One still
+  running then is canceled at the end of its current period, and the
+  condition is False with `InvoiceRunSwitchMissed`: billing holds the
+  account's invoices. It stays held after that subscription ends, since
+  OpenMeter has invoiced the months after the switch date that billing
+  bills too, until staff credit what OpenMeter billed after it and
+  annotate the entitlement `openmeter.miloapis.com/invoice-run-overlap-credited`
+  (any value, such as the credit note's number). Only a mark made after
+  the subscription has ended counts: one made while it still runs is taken
+  off, since OpenMeter's last invoice is still to come.
+- If the subscription's billing period doesn't end on the switch date, it
+  isn't canceled, and the condition is False with
+  `InvoiceRunSwitchNotBillingDay`: OpenMeter would keep invoicing the
+  account alongside billing until someone looks.
+- Staff can split an account on any other day: set the switch date to a day
+  after today, and annotate the entitlement
+  `openmeter.miloapis.com/end-on-switch-date: "true"`. Its subscription is
+  ended in the last half hour before the switch date.
+
+  | | OpenMeter bills | Billing bills |
+  |---|---|---|
+  | Usage | up to when the subscription ends | from the switch date |
+  | A fee in advance | the whole of a period that began before the switch date, with nothing credited | from its next period |
+  | A fee in arrears | the part of that period before the subscription ended | from its next period |
+
+  So nothing is billed twice. Usage in those last minutes, and the rest of
+  an arrears fee's period, aren't billed. If the provider misses that half
+  hour, the account is held with `InvoiceRunSwitchMissed`, as above.
 
 ## What Stays the Same
 

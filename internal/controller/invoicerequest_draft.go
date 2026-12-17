@@ -91,8 +91,9 @@ func contractOfferFor(offer *billingv1alpha1.Offer, account *billingv1alpha1.Bil
 
 // draftSnapshots are the snapshots billing would take of an Offer's
 // servicePricingRefs when it's published (billing's buildSnapshots): each
-// pricing with the ref's discount, or the Offer's, its quantity (1 for a
-// fee without one), billing timing and periods. missing names a pricing
+// pricing with the ref's key, location and discount, or the Offer's
+// discount, its quantity (1 for a fee without one), billing timing and
+// periods. missing names a pricing
 // that isn't there.
 func (r *InvoiceRequestReconciler) draftSnapshots(
 	ctx context.Context, offer *billingv1alpha1.Offer,
@@ -120,6 +121,8 @@ func (r *InvoiceRequestReconciler) draftSnapshots(
 		}
 		snapshots = append(snapshots, billingv1alpha1.ServicePricingSnapshot{
 			Name:          sp.Name,
+			Key:           ref.Key,
+			Location:      ref.Location,
 			Discount:      discount.DeepCopy(),
 			Quantity:      quantity,
 			BillingTiming: ref.BillingTiming,

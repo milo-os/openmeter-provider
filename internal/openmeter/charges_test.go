@@ -152,105 +152,23 @@ func newChargeTestClient(t *testing.T) (Client, *chargeServer) {
 	return c, s
 }
 
-func testChargeLine() ChargeLine {
-	return ChargeLine{
-		Charge: "org-acme/install", ChargeUID: "uid-1", Currency: "USD", Name: "Cross-connect install",
-		Amount: "450.00", Quantity: "2", UnitAmount: "250.00", DiscountPercent: "10",
-		From: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC),
-		InvoiceAt: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), TaxCode: "txcd_20030000",
-	}
-}
-
-func TestCreateAndFindChargeLine(t *testing.T) {
-	c, s := newChargeTestClient(t)
-	ctx := context.Background()
-
-	ref, err := c.CreateChargeLine(ctx, "cust", testChargeLine())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ref.Pending() || ref.LineID == "" {
-		t.Fatalf("ref = %+v", ref)
-	}
-
-	sent := s.created[0]
-	line := sent.Lines[0]
-	if sent.Currency != "USD" || line.Name != "Cross-connect install" {
-		t.Errorf("sent %+v", sent)
-	}
-	if !line.Period.From.Equal(testChargeLine().From) || !line.Period.To.Equal(testChargeLine().To) {
-		t.Errorf("period = %+v", line.Period)
-	}
-	flat, err := line.RateCard.Price.AsFlatPriceWithPaymentTerm()
-	if err != nil || flat.Amount != "450.00" {
-		t.Errorf("price = %+v, %v; want the amount after the discount", flat, err)
-	}
-	if line.RateCard.Discounts != nil {
-		t.Error("a rate card discount was sent; OpenMeter drops it on manual lines")
-	}
-	if line.RateCard.TaxConfig == nil || line.RateCard.TaxConfig.Stripe.Code != "txcd_20030000" {
-		t.Errorf("tax config = %+v", line.RateCard.TaxConfig)
-	}
-	md := *line.Metadata
-	if md[ChargeUIDMetadataKey] != "uid-1" || md[ChargeQuantityMetadataKey] != "2" ||
-		md[ChargeUnitMetadataKey] != "250.00" || md[ChargeDiscountMetadataKey] != "10" {
-		t.Errorf("metadata = %v", md)
-	}
-
-	found, err := c.FindChargeLine(ctx, "cust", "uid-1")
-	if err != nil || found == nil || found.LineID != ref.LineID {
-		t.Fatalf("FindChargeLine = %+v, %v", found, err)
-	}
-	if !strings.Contains(s.listQueries[0], "expand=lines") {
-		t.Errorf("list query %q doesn't expand lines", s.listQueries[0])
-	}
-	missing, err := c.FindChargeLine(ctx, "cust", "uid-other")
-	if err != nil || missing != nil {
-		t.Fatalf("FindChargeLine for another charge = %+v, %v", missing, err)
-	}
-}
-
+// Lines invoiced now go together on an invoice of their own, and leave
+// every other pending line where it is.
 func TestInvoiceChargeLinesNow(t *testing.T) {
 	c, s := newChargeTestClient(t)
 	ctx := context.Background()
-	other := testChargeLine()
-	other.ChargeUID = "uid-other"
-	if _, err := c.CreateChargeLine(ctx, "cust", other); err != nil {
-		t.Fatal(err)
-	}
-	ref, err := c.CreateChargeLine(ctx, "cust", testChargeLine())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.InvoiceChargeLinesNow(ctx, "cust", ref.LineID); err != nil {
-		t.Fatal(err)
-	}
-	if got := s.actions[0].Filters; got == nil || got.LineIds == nil || len(*got.LineIds) != 1 || (*got.LineIds)[0] != ref.LineID {
-		t.Fatalf("action filters = %+v; want only the one line", got)
-	}
-	found, err := c.FindChargeLine(ctx, "cust", "uid-1")
-	if err != nil || found == nil || found.Pending() {
-		t.Fatalf("after invoicing now: %+v, %v", found, err)
-	}
-	stillPending, _ := c.FindChargeLine(ctx, "cust", "uid-other")
-	if stillPending == nil || !stillPending.Pending() {
-		t.Fatalf("the other charge moved: %+v", stillPending)
-	}
-}
-
-func TestInvoiceChargeLinesNow_Together(t *testing.T) {
-	c, s := newChargeTestClient(t)
-	ctx := context.Background()
-	var ids []string
-	for _, uid := range []string{"uid-gpu", "uid-cpu"} {
-		line := testChargeLine()
-		line.ChargeUID = uid
-		ref, err := c.CreateChargeLine(ctx, "cust", line)
-		if err != nil {
-			t.Fatal(err)
+	at := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
+	refs := map[string]ChargeLineRef{}
+	for _, uid := range []string{"gpu", "cpu", "other"} {
+		ref, err := c.CreateCatchUpLine(ctx, "cust", CatchUpLine{
+			UID: uid, Pricing: uid, Currency: "USD", Name: uid, AmountBeforeDiscount: "450.00", From: at.AddDate(0, 0, -3), To: at, InvoiceAt: at,
+		})
+		if err != nil || !ref.Pending() {
+			t.Fatalf("CreateCatchUpLine = %+v, %v", ref, err)
 		}
-		ids = append(ids, ref.LineID)
+		refs[uid] = ref
 	}
+	ids := []string{refs["gpu"].LineID, refs["cpu"].LineID}
 	if err := c.InvoiceChargeLinesNow(ctx, "cust", ids...); err != nil {
 		t.Fatal(err)
 	}
@@ -260,10 +178,16 @@ func TestInvoiceChargeLinesNow_Together(t *testing.T) {
 	if got := s.actions[0].Filters; got == nil || got.LineIds == nil || !slices.Equal(*got.LineIds, ids) {
 		t.Fatalf("action filters = %+v; want both lines", got)
 	}
-	gpu, _ := c.FindChargeLine(ctx, "cust", "uid-gpu")
-	cpu, _ := c.FindChargeLine(ctx, "cust", "uid-cpu")
+	gpu, _ := c.FindCatchUpLine(ctx, "cust", "gpu")
+	cpu, _ := c.FindCatchUpLine(ctx, "cust", "cpu")
 	if gpu == nil || cpu == nil || gpu.Pending() || gpu.InvoiceID != cpu.InvoiceID {
 		t.Fatalf("lines = %+v and %+v, want both on one invoice", gpu, cpu)
+	}
+	if other, _ := c.FindCatchUpLine(ctx, "cust", "other"); other == nil || !other.Pending() {
+		t.Fatalf("the other line moved: %+v", other)
+	}
+	if !strings.Contains(s.listQueries[0], "expand=lines") {
+		t.Errorf("list query %q doesn't expand lines", s.listQueries[0])
 	}
 	if err := c.InvoiceChargeLinesNow(ctx, "cust"); !IsPermanent(err) {
 		t.Errorf("no lines: err = %v, want permanent", err)

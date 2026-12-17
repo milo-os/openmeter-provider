@@ -3,16 +3,13 @@
 package controller
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 	"github.com/shopspring/decimal"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
@@ -31,9 +28,9 @@ const maxStripeInvoiceLines = 250
 //     description names (see offer_mapping.go), so the Stripe line is that
 //     pricing's Product; its quantity, unit price and amount are
 //     OpenMeter's, and its discount is the rate card's percentage.
-//   - A charge staff added (its line carries datum_charge) becomes one
-//     Stripe line from the Charge: its description, pricing (or the custom
-//     charge pricing), quantity, unit price, tax, discount and note.
+//   - A line from a charge staff added (it carries datum_charge) can't be
+//     built: charges have been removed, and the line doesn't say what it's
+//     for. Billing puts lines staff add on the invoices it builds.
 //   - A contract fee's catch-up line (datum_contract_catch_up: the days
 //     before its subscription started, see contract_catchup.go) is folded
 //     into the fee's first-period line when it runs on from it and neither
@@ -41,17 +38,13 @@ const maxStripeInvoiceLines = 250
 //     contract's start. Otherwise it's a line of its own, under the fee's
 //     pricing.
 //
-// It also returns when each line says payment is due (see
-// invoiceDaysUntilDue).
-//
 // A detailed line with nothing to bill is left off. When a line can't be
 // built, held says why: the invoice waits until someone looks.
-func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv om.Invoice, supplyDates map[string]billingv1alpha1.ServicePeriod) ([]stripev1alpha1.StripeInvoiceLine, []lineDueDays, string, error) {
+func invoiceWriterLines(inv om.Invoice, supplyDates map[string]billingv1alpha1.ServicePeriod) (lines []stripev1alpha1.StripeInvoiceLine, held string) {
 	if inv.Lines == nil {
-		return nil, nil, "OpenMeter returned it without its lines", nil
+		return nil, "OpenMeter returned it without its lines"
 	}
 	var out, catchUps []stripev1alpha1.StripeInvoiceLine
-	var dues []lineDueDays
 	for _, line := range *inv.Lines {
 		if line.DeletedAt != nil || line.Status != om.InvoiceLineStatusValid {
 			continue
@@ -59,35 +52,25 @@ func (r *BillingAccountReconciler) invoiceWriterLines(ctx context.Context, inv o
 		if pricing := lineMetadata(line.Metadata)[openmeter.CatchUpMetadataKey]; pricing != "" {
 			l, held := catchUpWriterLine(line, pricing)
 			if held != "" {
-				return nil, nil, held, nil
+				return nil, held
 			}
 			catchUps = append(catchUps, l)
-			dues = append(dues, lineDueDays{line: fmt.Sprintf("line %s (%s)", line.Id, line.Name)})
 			continue
 		}
 		if ref := lineMetadata(line.Metadata)[openmeter.ChargeMetadataKey]; ref != "" {
-			l, days, held, err := r.chargeWriterLine(ctx, line, ref)
-			if err != nil || held != "" {
-				return nil, nil, held, err
-			}
-			out = append(out, l)
-			dues = append(dues, lineDueDays{line: "charge " + ref, days: days})
-			continue
+			return nil, fmt.Sprintf("line %s (%s) is for charge %s, and charges have been removed", line.Id, line.Name, ref)
 		}
-		lines, held := usageWriterLines(line, supplyDates)
+		built, held := usageWriterLines(line, supplyDates)
 		if held != "" {
-			return nil, nil, held, nil
+			return nil, held
 		}
-		out = append(out, lines...)
-		if len(lines) > 0 {
-			dues = append(dues, lineDueDays{line: fmt.Sprintf("line %s (%s)", line.Id, line.Name)})
-		}
+		out = append(out, built...)
 	}
 	out = foldCatchUps(out, catchUps)
 	if len(out) > maxStripeInvoiceLines {
-		return nil, nil, fmt.Sprintf("it has %d lines to bill, more than a StripeInvoice takes (%d)", len(out), maxStripeInvoiceLines), nil
+		return nil, fmt.Sprintf("it has %d lines to bill, more than a StripeInvoice takes (%d)", len(out), maxStripeInvoiceLines)
 	}
-	return out, dues, "", nil
+	return out, ""
 }
 
 // catchUpWriterLine builds the Stripe line for a contract fee's catch-up
@@ -161,45 +144,6 @@ func foldCatchUps(lines, catchUps []stripev1alpha1.StripeInvoiceLine) []stripev1
 	return lines
 }
 
-// lineDueDays is when one line on the invoice says payment is due: a
-// charge's own spec.daysUntilDue, or nil for the account's payment terms,
-// as every other line is.
-type lineDueDays struct {
-	line string
-	days *int32
-}
-
-// invoiceDaysUntilDue is the StripeInvoice's spec.daysUntilDue from its
-// lines: nil when none sets its own, so the account's net days apply, or
-// the days every line gives. When the lines don't agree, held names each
-// line's due date and the invoice waits: billing has the charges invoiced
-// together give the same days, and choosing one would ask the customer to
-// pay some of them earlier, or later, than staff set.
-func invoiceDaysUntilDue(dues []lineDueDays) (days *int32, held string) {
-	agree := true
-	for _, d := range dues {
-		if d.days != nil {
-			days = d.days
-		}
-		if !ptr.Equal(d.days, dues[0].days) {
-			agree = false
-		}
-	}
-	if days == nil || agree {
-		return days, ""
-	}
-	given := make([]string, 0, len(dues))
-	for _, d := range dues {
-		when := "by the account's payment terms"
-		if d.days != nil {
-			when = fmt.Sprintf("in %d days", *d.days)
-		}
-		given = append(given, d.line+" is due "+when)
-	}
-	return nil, "its lines don't agree on when payment is due (" + strings.Join(given, "; ") +
-		"); correct the charges so they all give the same daysUntilDue"
-}
-
 // usageWriterLines builds the Stripe lines for one of the account's
 // contract or usage lines: one per detailed line with something to bill.
 func usageWriterLines(line om.InvoiceLine, supplyDates map[string]billingv1alpha1.ServicePeriod) ([]stripev1alpha1.StripeInvoiceLine, string) {
@@ -257,86 +201,6 @@ func usageWriterLines(line om.InvoiceLine, supplyDates map[string]billingv1alpha
 		out = append(out, l)
 	}
 	return out, ""
-}
-
-// chargeWriterLine builds the Stripe line for a charge staff added, from
-// the Charge its line names (namespace/name), and returns the charge's own
-// due days, nil when it doesn't set them.
-func (r *BillingAccountReconciler) chargeWriterLine(ctx context.Context, line om.InvoiceLine, ref string) (stripev1alpha1.StripeInvoiceLine, *int32, string, error) {
-	ns, name, ok := strings.Cut(ref, "/")
-	if !ok {
-		return stripev1alpha1.StripeInvoiceLine{}, nil, fmt.Sprintf("line %s names charge %q, which isn't namespace/name", line.Id, ref), nil
-	}
-	var charge billingv1alpha1.Charge
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &charge); err != nil {
-		if apierrors.IsNotFound(err) {
-			return stripev1alpha1.StripeInvoiceLine{}, nil, fmt.Sprintf("line %s is for charge %s, which no longer exists", line.Id, ref), nil
-		}
-		return stripev1alpha1.StripeInvoiceLine{}, nil, "", fmt.Errorf("get charge %s: %w", ref, err)
-	}
-	if uid := lineMetadata(line.Metadata)[openmeter.ChargeUIDMetadataKey]; uid != "" && uid != string(charge.UID) {
-		return stripev1alpha1.StripeInvoiceLine{}, nil, fmt.Sprintf("line %s is for an earlier charge called %s", line.Id, ref), nil
-	}
-
-	pricing := stripev1alpha1.ServicePricingRef{Namespace: billingv1alpha1.DefaultServicePricingNamespace}
-	switch {
-	case charge.Spec.ServicePricingRef != nil:
-		pricing.Name = charge.Spec.ServicePricingRef.Name
-		if charge.Spec.ServicePricingRef.Namespace != "" {
-			pricing.Namespace = charge.Spec.ServicePricingRef.Namespace
-		}
-	case r.InvoiceWriter != nil && r.InvoiceWriter.CustomChargePricing != "":
-		pricing.Name = r.InvoiceWriter.CustomChargePricing
-	default:
-		return stripev1alpha1.StripeInvoiceLine{}, nil, fmt.Sprintf(
-			"charge %s has no catalog item, and no custom charge pricing is configured (invoiceWriter.customChargePricing)", ref), nil
-	}
-
-	quantity, err1 := decimal.NewFromString(charge.Spec.Quantity)
-	unit, err2 := decimal.NewFromString(charge.Spec.UnitAmount)
-	if err1 != nil || err2 != nil {
-		return stripev1alpha1.StripeInvoiceLine{}, nil, fmt.Sprintf("charge %s's quantity or unit amount isn't a number", ref), nil
-	}
-	l := stripev1alpha1.StripeInvoiceLine{
-		Key:               line.Id,
-		Description:       truncate(charge.Spec.Description, 500),
-		ServicePricingRef: pricing,
-		Quantity:          quantity.String(),
-		UnitAmount:        unit.String(),
-		// Before the discount: OpenMeter's line holds the amount after it,
-		// and the totals are compared after discounts. The unit amount can
-		// carry up to twelve decimal places, so this is rounded to the cent,
-		// half away from zero, as billing rounds the charge's amount.
-		Amount:          quantity.Mul(unit).StringFixed(2),
-		Period:          inclusivePeriod(line.Period),
-		DiscountPercent: charge.Spec.DiscountPercent,
-		Note:            charge.Spec.Note,
-		Metadata: map[string]string{
-			lineMetadataServicePricing: pricing.Name,
-			lineMetadataOpenMeterLine:  line.Id,
-			lineMetadataCharge:         ref,
-			"charge_uid":               string(charge.UID),
-		},
-	}
-	if by := charge.Annotations[billingv1alpha1.ChargeAddedByAnnotation]; by != "" {
-		l.Metadata["added_by"] = truncate(by, 500)
-	}
-	if unit := charge.Spec.PricingUnit; unit != "" {
-		// What the unit price is per, for staff and the portals. It's
-		// never printed on the invoice.
-		l.Metadata[lineMetadataPricingUnit] = unit
-	}
-	if tax := charge.Spec.Tax; tax != nil {
-		l.Tax = &stripev1alpha1.StripeInvoiceLineTax{Code: tax.Code, Taxable: tax.Taxable}
-		if tax.Taxable != nil && !*tax.Taxable {
-			l.Tax.Code = ""
-		}
-	}
-	var days *int32
-	if d := charge.Spec.DaysUntilDue; d != nil {
-		days = ptr.To(*d)
-	}
-	return l, days, "", nil
 }
 
 // feeSupplyDates are the supply dates of the account's one-time contract
