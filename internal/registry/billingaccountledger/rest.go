@@ -166,7 +166,8 @@ func (r *REST) List(ctx context.Context, options *metainternalversion.ListOption
 
 // invoicesByAccount lists the namespace's Invoices, once, and groups them
 // by the billing account each belongs to. An account's ledger is built
-// from its own group and nothing else.
+// from its own group and nothing else. Invoices left over from before are
+// left out: see leftover.
 func (r *REST) invoicesByAccount(ctx context.Context, namespace string) (map[string][]billingv1alpha1.Invoice, error) {
 	var invoices billingv1alpha1.InvoiceList
 	if err := r.milo.List(ctx, &invoices, client.InNamespace(namespace)); err != nil {
@@ -174,6 +175,9 @@ func (r *REST) invoicesByAccount(ctx context.Context, namespace string) (map[str
 	}
 	byAccount := map[string][]billingv1alpha1.Invoice{}
 	for i := range invoices.Items {
+		if leftover(&invoices.Items[i]) {
+			continue
+		}
 		account := invoices.Items[i].Spec.BillingAccountRef.Name
 		byAccount[account] = append(byAccount[account], invoices.Items[i])
 	}
