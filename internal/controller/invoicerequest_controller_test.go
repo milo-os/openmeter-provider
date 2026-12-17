@@ -407,3 +407,41 @@ func TestInvoiceRequest_PreviewBeforeAUsageOnlyContractStarts(t *testing.T) {
 		t.Errorf("message = %q", c.Message)
 	}
 }
+
+// Billing previews the accounts it invoices, and every change of Offer:
+// OpenMeter would show an invoice nobody sends.
+func TestInvoiceRequest_LeavesBillingsPreviews(t *testing.T) {
+	invoiced := func(status metav1.ConditionStatus) *billingv1alpha1.BillingEntitlement {
+		be := testEntitlement(testBEName, contractOfferName)
+		apimeta.SetStatusCondition(&be.Status.Conditions, metav1.Condition{
+			Type: billingv1alpha1.BillingEntitlementConditionInvoiceRun, Status: status, Reason: "Switched",
+		})
+		return be
+	}
+	change := invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview)
+	change.Spec.OfferChange = &billingv1alpha1.InvoiceRequestOfferChange{OfferRef: billingv1alpha1.OfferReference{Name: contractOfferName}}
+	for name, tt := range map[string]struct {
+		be       *billingv1alpha1.BillingEntitlement
+		ir       *billingv1alpha1.InvoiceRequest
+		answered bool
+	}{
+		"an account billing invoices":   {be: invoiced(metav1.ConditionTrue), ir: invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview)},
+		"a change of Offer":             {be: invoiced(metav1.ConditionFalse), ir: change},
+		"an account OpenMeter invoices": {be: invoiced(metav1.ConditionFalse), ir: invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview), answered: true},
+		"a request to invoice now":      {be: invoiced(metav1.ConditionTrue), ir: invoiceRequestObj(billingv1alpha1.InvoiceRequestModeIssue), answered: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			omc := &fakeInvoicingClient{}
+			ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), tt.be, tt.ir.DeepCopy()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if answered := ir.Status.Phase != ""; answered != tt.answered {
+				t.Errorf("status = %+v, answered %v, want %v", ir.Status, answered, tt.answered)
+			}
+			if !tt.answered && omc.calls != 0 {
+				t.Errorf("asked OpenMeter %d times", omc.calls)
+			}
+		})
+	}
+}
