@@ -73,8 +73,8 @@ const (
 	// re-reconciled while one of its subscriptions changed within the last
 	// subscriptionChangeRecheckWindow. OpenMeter invoices one-time fees and
 	// other charges billed in advance as soon as a subscription starts or
-	// changes, and staff setting up a contract expect that invoice to show up
-	// in Milo straight away, not at the next syncedRequeueAfter.
+	// changes, and staff expect that invoice to show up in Milo straight
+	// away, not at the next syncedRequeueAfter.
 	subscriptionChangeRecheckAfter = 30 * time.Second
 	// subscriptionChangeRecheckWindow is how long after a subscription
 	// change the account is re-reconciled every
@@ -509,8 +509,8 @@ func (r *BillingAccountReconciler) syncedRequeue(ctx context.Context, account *b
 		if err != nil {
 			continue
 		}
-		// A subscription starting shortly (a contract's late start) is
-		// rechecked until the window after its start ends.
+		// A subscription starting shortly is rechecked until the window
+		// after its start ends.
 		if since := now.Sub(changedAt); since < subscriptionChangeRecheckWindow {
 			return subscriptionChangeRecheckAfter
 		}

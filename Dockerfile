@@ -6,7 +6,7 @@ ARG VERSION=dev
 ARG GIT_COMMIT=unknown
 ARG GIT_TREE_STATE=unknown
 ARG BUILD_DATE=unknown
-# Go build tags: test/timetravel builds with timetravel. Releases build with none.
+# Go build tags. Releases build with none.
 ARG GO_BUILD_TAGS=""
 
 WORKDIR /workspace

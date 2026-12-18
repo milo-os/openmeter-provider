@@ -42,11 +42,6 @@ const maxSubscriptionSteps = 4
 // any earlier); this leaves room for the two clocks to differ.
 const periodChangeTolerance = 90 * time.Second
 
-// ContractStartTolerance is how long after a contract's start a
-// subscription may start on it and still count as on time: the same
-// window a contract start is timed within (see contractStartTime).
-const ContractStartTolerance = periodChangeTolerance
-
 // DesiredSubscription is the subscription a reconciler wants a customer to
 // have: exactly one live subscription on the active version of PlanKey.
 type DesiredSubscription struct {
@@ -60,56 +55,11 @@ type DesiredSubscription struct {
 	// BillingAnchor, when set, is the date a new subscription's billing
 	// cycles count from. OpenMeter moves it back to the nearest cycle
 	// boundary before the subscription starts, so any 1st of a month bills
-	// on the 1st, and a contract starting on the 18th bills on the 18th
-	// (the last day of shorter months for the 29th to 31st). Unset, a
-	// subscription bills from the day it starts. Changes and migrations
-	// keep the existing subscription's anchor, unless MoveAnchor is set.
+	// on the 1st, and any 18th on the 18th (the last day of shorter months
+	// for the 29th to 31st). Unset, a subscription bills from the day it
+	// starts. Changes and migrations keep the existing subscription's
+	// anchor.
 	BillingAnchor *time.Time
-	// MoveAnchor makes a plan change move the subscription to
-	// BillingAnchor instead of keeping its own: an account moving onto a
-	// contract bills on the contract's day from then on.
-	MoveAnchor bool
-	// ChangeAtPeriodEnd makes a plan change wait until the subscription's
-	// current billing period ends, so the period is billed entirely by the
-	// plan it started on: an amended contract carries one price per
-	// invoice. Until then nothing changes, and SubscriptionState.ChangeAt
-	// says when it will. The change is timed at the boundary, so it must be
-	// made within periodChangeTolerance of it; later than that it waits for
-	// the next one, unless ChangeDue has passed. Migrations to a new version
-	// of the same plan are still immediate.
-	//
-	// When the current plan bills a quarterly or annual fee in advance, the
-	// change waits for the end of that fee's period instead, a boundary
-	// every three or twelve months from the billing anchor: OpenMeter
-	// doesn't credit an issued invoice, so a change mid-period would charge
-	// the rest of the period again on the new plan. Such a boundary is never
-	// made late, even after ChangeDue: a missed one waits for the next.
-	ChangeAtPeriodEnd bool
-	// ChangeDue is when a change deferred by ChangeAtPeriodEnd was due, as
-	// SubscriptionState.ChangeAt reported it. Once it has passed, a change
-	// that missed its boundary (the provider was down, say) is made
-	// immediately rather than a period late.
-	ChangeDue *time.Time
-	// StartsAt is when a contract's subscription should start: its
-	// startsAt. A subscription created, or changed onto the contract with
-	// MoveAnchor, within periodChangeTolerance of it is timed at it, so its
-	// first billing period is whole and OpenMeter prorates nothing billed in
-	// advance. A change is only timed there when StartsAt is also a billing
-	// boundary of the subscription it changes, as OpenMeter only ends a
-	// subscription early on one. Otherwise, or later, the subscription
-	// starts now and its first period is prorated.
-	StartsAt *time.Time
-	// LateStartLead, when set, starts a contract's subscription that long
-	// from now rather than at once, when it would otherwise start now:
-	// the contract started before the account moved onto it (see
-	// StartsAt). OpenMeter invoices fees billed in advance the moment a
-	// subscription starts, so a later start leaves time to add a catch-up
-	// line for the days before it (see catchup.go), which OpenMeter then
-	// invoices with the fees' first period. An account on another
-	// subscription has it canceled now, and isn't subscribed in between;
-	// unless it can't pay (PaymentNotReady), or that subscription's plan
-	// bills fees in advance, when it's changed at once.
-	LateStartLead time.Duration
 	// PaymentNotReady says the account has no way to pay yet: no usable
 	// default payment method and no payment terms. EnsureSubscription then
 	// creates no subscription and returns ErrCustomerBillingNotReady, as
@@ -131,10 +81,6 @@ type SubscriptionState struct {
 	Pending *om.Subscription
 	// PlanVersion is the active version of the desired plan.
 	PlanVersion int
-	// ChangeAt, when set, is when Current changes to the desired plan,
-	// which it isn't on yet: the end of its billing period, for a
-	// DesiredSubscription with ChangeAtPeriodEnd.
-	ChangeAt *time.Time
 	// BridgedUntil, when set, says Current is on a bridge plan of the
 	// desired plan (see BridgePlanKey): the plan's active version with its
 	// graduated tiers continuing from the usage earlier in the billing
@@ -333,54 +279,6 @@ func (c *client) EnsureSubscription(ctx context.Context, desired DesiredSubscrip
 			}
 			step.at = at
 		}
-		if step.kind == stepChange && desired.ChangeAtPeriodEnd && !leavingBridge {
-			period, err := c.currentBillingPeriod(ctx, step.target.Id)
-			if err != nil {
-				return SubscriptionState{}, fmt.Errorf("get billing period: %w", err)
-			}
-			every, err := c.inAdvanceFeeMonths(ctx, step.target)
-			if err != nil {
-				return SubscriptionState{}, fmt.Errorf("read the current plan's fees: %w", err)
-			}
-			at, wait := periodChangeTime(step.target, period, now, desired.ChangeDue, every)
-			if wait != nil {
-				return SubscriptionState{Current: step.target, PlanVersion: activeVersion, ChangeAt: wait, Changed: changed}, nil
-			}
-			step.at = at
-		}
-		if step.at.IsZero() && desired.StartsAt != nil &&
-			(step.kind == stepCreate || (step.kind == stepChange && desired.MoveAnchor)) {
-			at, err := c.contractStartTime(ctx, step, *desired.StartsAt, now)
-			if err != nil {
-				return SubscriptionState{}, fmt.Errorf("get billing period: %w", err)
-			}
-			step.at = at
-		}
-		if step.at.IsZero() && desired.LateStartLead > 0 && !leavingBridge {
-			switch {
-			case step.kind == stepCreate:
-				step.at = lateStartTime(now, desired.LateStartLead)
-			case step.kind == stepChange && desired.MoveAnchor && !desired.PaymentNotReady:
-				// A plan that bills fees in advance already charged the days
-				// a catch-up would (and billing refuses a contract starting
-				// in the past over it), and a subscription put back onto it
-				// would charge them again: changed at once instead.
-				inAdvance, err := c.billsInAdvance(ctx, step.target)
-				if err != nil {
-					return SubscriptionState{}, fmt.Errorf("read the current plan's fees: %w", err)
-				}
-				if inAdvance {
-					break
-				}
-				sub, err := c.startLate(ctx, desired, step, now)
-				if err != nil {
-					return SubscriptionState{}, fmt.Errorf("start the contract's subscription: %w", err)
-				}
-				// Re-listing straight away could still show the canceled
-				// subscription live, and restore it.
-				return SubscriptionState{Current: sub, PlanVersion: activeVersion, Changed: true}, nil
-			}
-		}
 		if step.kind == stepChange {
 			if step.plan, err = c.bridgePlan(ctx, desired, step, *active, subs, now); err != nil {
 				return SubscriptionState{}, fmt.Errorf("bridge the change: %w", err)
@@ -443,9 +341,6 @@ func (c *client) applySubscriptionStep(ctx context.Context, desired DesiredSubsc
 			Plan:     om.PlanReferenceInput{Key: target.Key},
 			Timing:   timing,
 			Metadata: &metadata,
-		}
-		if desired.MoveAnchor {
-			change.BillingAnchor = desired.BillingAnchor
 		}
 		var body om.SubscriptionChange
 		if err := body.FromPlanSubscriptionChange(change); err != nil {
@@ -515,133 +410,12 @@ func (c *client) createSubscription(ctx context.Context, desired DesiredSubscrip
 	return *rsp.JSON201, nil
 }
 
-// startLate moves the customer off step.target onto desired's plan,
-// LateStartLead from now: OpenMeter can only change a subscription at once
-// or on a billing date, so step.target is canceled now and the contract's
-// subscription created to start later.
-//
-// The customer is never left without a subscription. If OpenMeter refuses
-// the later start, the contract's subscription starts now instead (its
-// catch-up is then invoiced on its own); if it refuses that too, the
-// customer goes back onto step.target's plan, billed as before, and the
-// error is returned so the move is tried again.
-func (c *client) startLate(ctx context.Context, desired DesiredSubscription, step subscriptionStep, now time.Time) (om.Subscription, error) {
-	var timing om.SubscriptionTiming
-	if err := timing.FromSubscriptionTimingEnum(om.SubscriptionTimingEnumImmediate); err != nil {
-		return om.Subscription{}, &PermanentError{Err: err}
-	}
-	rsp, err := c.api.CancelSubscriptionWithResponse(ctx, step.target.Id, om.CancelSubscriptionJSONRequestBody{Timing: &timing})
-	if err != nil {
-		return om.Subscription{}, classify(nil, nil, err)
-	}
-	if err := classifySubscription(rsp.HTTPResponse, rsp.Body); err != nil {
-		return om.Subscription{}, fmt.Errorf("cancel subscription %s: %w", step.target.Id, err)
-	}
-	ended := now
-	if rsp.JSON200 != nil && rsp.JSON200.ActiveTo != nil && rsp.JSON200.ActiveTo.After(ended) {
-		ended = *rsp.JSON200.ActiveTo
-	}
-	sub, lateErr := c.createSubscription(ctx, desired, lateStartTime(ended, desired.LateStartLead), 0)
-	if lateErr == nil {
-		c.leavePlanCopy(ctx, step.target)
-		return sub, nil
-	}
-	if sub, err := c.createSubscription(ctx, desired, time.Time{}, 0); err == nil {
-		c.leavePlanCopy(ctx, step.target)
-		return sub, nil
-	}
-	if step.target.Plan == nil {
-		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w", desired.PlanKey, step.target.Id, lateErr)
-	}
-	restored, err := c.resubscribe(ctx, desired, step.target, now)
-	if err != nil {
-		return om.Subscription{}, fmt.Errorf("subscribe to plan %s after canceling subscription %s: %w; and back onto plan %s version %d: %w",
-			desired.PlanKey, step.target.Id, lateErr, step.target.Plan.Key, step.target.Plan.Version, err)
-	}
-	return om.Subscription{}, fmt.Errorf("subscribe to plan %s: %w; the customer is back on plan %s version %d (as plan %s) until the next attempt",
-		desired.PlanKey, lateErr, step.target.Plan.Key, step.target.Plan.Version, restored.Plan.Key)
-}
-
-// resubscribe puts the customer back onto previous's exact plan version,
-// with its anchor and metadata, after previous was canceled. OpenMeter only
-// subscribes to a plan's active version, so a version since superseded is
-// copied into a plan of the customer's own, as a bridge plan is (see
-// BridgePlanKey), which the next successful move deletes.
-func (c *client) resubscribe(ctx context.Context, desired DesiredSubscription, previous om.Subscription, now time.Time) (om.Subscription, error) {
-	back := desired
-	back.PlanKey = previous.Plan.Key
-	back.BillingAnchor = nil
-	if !previous.BillingAnchor.IsZero() {
-		anchor := previous.BillingAnchor
-		back.BillingAnchor = &anchor
-	}
-	if previous.Metadata != nil {
-		back.Metadata = *previous.Metadata
-	}
-	versions, err := c.ListPlanVersions(ctx, previous.Plan.Key)
-	if err != nil {
-		return om.Subscription{}, err
-	}
-	var plan *omv3.BillingPlan
-	for i := range versions {
-		if versions[i].Version == previous.Plan.Version {
-			plan = &versions[i]
-		}
-	}
-	if plan == nil {
-		return om.Subscription{}, &PermanentError{Err: fmt.Errorf("plan %s version %d not found", previous.Plan.Key, previous.Plan.Version)}
-	}
-	if plan.Status == omv3.BillingPlanStatusActive {
-		return c.createSubscription(ctx, back, time.Time{}, plan.Version)
-	}
-	key := planCopyKey(plan.Key, desired.CustomerKey, now)
-	phases, err := copyPhases(plan.Phases)
-	if err != nil {
-		return om.Subscription{}, &PermanentError{Err: err}
-	}
-	copied, err := c.EnsurePlan(ctx, DesiredPlan{Key: key, Name: plan.Name, Currency: plan.Currency, Phases: phases})
-	if err != nil {
-		return om.Subscription{}, fmt.Errorf("copy plan %s version %d: %w", plan.Key, plan.Version, err)
-	}
-	back.PlanKey = copied.Key
-	return c.createSubscription(ctx, back, time.Time{}, copied.Version)
-}
-
-// planCopyKey is the key of the customer's own copy of planKey, made at
-// now: BridgePlanKey's, with as much of planKey as fits OpenMeter's limit
-// on a key, so a copy can always be made. A copy of a plan with a long key
-// is then still recognised as a bridge plan, and deleted as one, though
-// not as a bridge of planKey itself.
-func planCopyKey(planKey string, customer CustomerKey, now time.Time) string {
-	key := BridgePlanKey(planKey, customer, now)
-	if over := len(key) - maxPlanKeyLength; over > 0 {
-		key = BridgePlanKey(strings.TrimRight(planKey[:len(planKey)-over], "_"), customer, now)
-	}
-	return key
-}
-
-// leavePlanCopy deletes the plan of sub, a subscription just ended, when
-// it's one of the provider's per-customer copies. Best effort: a copy left
-// behind is harmless.
-func (c *client) leavePlanCopy(ctx context.Context, sub om.Subscription) {
-	if onBridge(sub) {
-		_ = c.deleteBridgePlan(ctx, sub.Plan.Key)
-	}
-}
-
-// lateStartTime is when a contract's subscription starts late: lead after
-// now, on a whole second.
-func lateStartTime(now time.Time, lead time.Duration) time.Time {
-	return now.Add(lead).Truncate(time.Second).Add(time.Second)
-}
-
 // changeSubscriptionV3 moves the subscription onto planKey@version, the
 // change and the migration in one, immediately or at step.at. The v1 API
 // refuses both when the plan converts usage, so they go through v3, which
 // cannot carry the subscription's metadata: v3 labels allow no "/" in keys
 // or values. Unlike v1, a v3 change without an anchor bills from the moment
-// of the change, so it carries the existing subscription's anchor over
-// (or desired.BillingAnchor, with MoveAnchor).
+// of the change, so it carries the existing subscription's anchor over.
 func (c *client) changeSubscriptionV3(ctx context.Context, desired DesiredSubscription, step subscriptionStep, planKey string, version int) error {
 	target := step.target
 	var timing omv3.BillingSubscriptionEditTiming
@@ -653,11 +427,7 @@ func (c *client) changeSubscriptionV3(ctx context.Context, desired DesiredSubscr
 		return &PermanentError{Err: err}
 	}
 	body := omv3.BillingSubscriptionChange{Timing: timing}
-	switch {
-	case step.kind == stepChange && desired.MoveAnchor && desired.BillingAnchor != nil:
-		anchor := *desired.BillingAnchor
-		body.BillingAnchor = &anchor
-	case !target.BillingAnchor.IsZero():
+	if !target.BillingAnchor.IsZero() {
 		anchor := target.BillingAnchor
 		body.BillingAnchor = &anchor
 	}
@@ -670,73 +440,6 @@ func (c *client) changeSubscriptionV3(ctx context.Context, desired DesiredSubscr
 	}{Key: &planKey, Version: &version}
 	_, err := c.v3.do(ctx, http.MethodPost, "/subscriptions/"+url.PathEscape(target.Id)+"/change", nil, body, nil)
 	return reclassifySubscription(err)
-}
-
-// contractStartTime is when a subscription created, or changed onto a
-// contract, starts: the contract's start, when it was no more than
-// periodChangeTolerance ago (OpenMeter starts a subscription up to two
-// minutes in the past) and, for a change, is a billing boundary of the
-// subscription changed (OpenMeter only ends one early on its boundaries).
-// Otherwise it's zero, for now.
-func (c *client) contractStartTime(ctx context.Context, step subscriptionStep, startsAt, now time.Time) (time.Time, error) {
-	if since := now.Sub(startsAt); since < 0 || since > periodChangeTolerance {
-		return time.Time{}, nil
-	}
-	if step.kind == stepCreate {
-		return startsAt, nil
-	}
-	period, err := c.currentBillingPeriod(ctx, step.target.Id)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if period != nil && period.From.Equal(startsAt) && !step.target.ActiveFrom.After(startsAt) {
-		return startsAt, nil
-	}
-	return time.Time{}, nil
-}
-
-// periodChangeTime decides when a plan change deferred to the end of the
-// subscription's billing period happens. Within periodChangeTolerance of a
-// period starting, it returns that start, to time the change at. Once due
-// has passed, the boundary was missed, and it returns neither, to change
-// immediately. Otherwise it returns when to come back: the end of the
-// current period.
-//
-// A subscription in its first period, which started when it did, waits for
-// the period to end, since a change at its start would leave it empty. With
-// no aligned period (OpenMeter reports one for active, aligned
-// subscriptions), the change happens immediately.
-//
-// everyMonths above 1 is the longest period of a fee the current plan bills
-// in advance (inAdvanceFeeMonths): only a boundary that many months on from
-// the subscription's billing anchor will do, and a missed one, even past
-// due, waits for the next, since changing mid-period would charge the rest
-// of the fee's period again.
-func periodChangeTime(sub om.Subscription, period *om.Period, now time.Time, due *time.Time, everyMonths int) (at time.Time, wait *time.Time) {
-	if period == nil {
-		return time.Time{}, nil
-	}
-	anchor := sub.BillingAnchor
-	if anchor.IsZero() {
-		anchor = sub.ActiveFrom
-	}
-	aligned := everyMonths <= 1 || monthsFrom(anchor, period.From)%everyMonths == 0
-	if aligned && period.From.After(sub.ActiveFrom) && !now.Before(period.From) && now.Sub(period.From) <= periodChangeTolerance {
-		return period.From, nil
-	}
-	if everyMonths <= 1 {
-		if due != nil && !now.Before(*due) {
-			return time.Time{}, nil
-		}
-		end := period.To
-		return time.Time{}, &end
-	}
-	months := monthsFrom(anchor, period.To)
-	if r := months % everyMonths; r != 0 {
-		months += everyMonths - r
-	}
-	end := addMonthsClamped(anchor, months)
-	return time.Time{}, &end
 }
 
 // monthsFrom is how many whole months a billing period boundary is from the
@@ -760,62 +463,10 @@ func addMonthsClamped(anchor time.Time, months int) time.Time {
 		anchor.Hour(), anchor.Minute(), anchor.Second(), anchor.Nanosecond(), time.UTC)
 }
 
-// inAdvanceFeeMonths is the longest cadence, in months, of a fee the
-// subscription's plan bills in advance: 3 for a quarterly fee, 12 for an
-// annual one, and 1 when it has neither (monthly fees, fees in arrears and
-// usage are billed for no more than the month). A plan that can't be found
-// counts as 1.
-func (c *client) inAdvanceFeeMonths(ctx context.Context, sub om.Subscription) (int, error) {
-	if sub.Plan == nil || sub.Plan.Key == "" {
-		return 1, nil
-	}
-	versions, err := c.ListPlanVersions(ctx, sub.Plan.Key)
-	if err != nil {
-		return 0, err
-	}
-	for _, plan := range versions {
-		if plan.Version == sub.Plan.Version {
-			return planInAdvanceFeeMonths(plan), nil
-		}
-	}
-	return 1, nil
-}
-
-// planInAdvanceFeeMonths is inAdvanceFeeMonths for a plan already read.
-// billsInAdvance reports whether the subscription's plan charges any fee in
-// advance: a one-time fee, or a recurring one billed in advance. A
-// subscription without a plan, or whose plan can't be found, counts as
-// charging one: the safe answer for its caller, which then changes it at
-// once rather than cancel what it couldn't put back.
-func (c *client) billsInAdvance(ctx context.Context, sub om.Subscription) (bool, error) {
-	if sub.Plan == nil || sub.Plan.Key == "" {
-		return true, nil
-	}
-	versions, err := c.ListPlanVersions(ctx, sub.Plan.Key)
-	if err != nil {
-		return false, err
-	}
-	for _, plan := range versions {
-		if plan.Version == sub.Plan.Version {
-			return planBillsInAdvance(plan), nil
-		}
-	}
-	return true, nil
-}
-
-// planBillsInAdvance reports whether plan has a rate card billed in
-// advance: a one-time fee, or a recurring one billed in advance.
-func planBillsInAdvance(plan omv3.BillingPlan) bool {
-	for _, phase := range plan.Phases {
-		for _, card := range phase.RateCards {
-			if card.PaymentTerm != nil && *card.PaymentTerm == omv3.BillingPricePaymentTermInAdvance {
-				return true
-			}
-		}
-	}
-	return false
-}
-
+// planInAdvanceFeeMonths is the longest cadence, in months, of a fee plan
+// bills in advance: 3 for a quarterly fee, 12 for an annual one, and 1 when
+// it has neither (monthly fees, fees in arrears and usage are billed for no
+// more than the month).
 func planInAdvanceFeeMonths(plan omv3.BillingPlan) int {
 	longest := 1
 	for _, phase := range plan.Phases {
@@ -849,8 +500,8 @@ func (c *client) currentBillingPeriod(ctx context.Context, subscriptionID string
 // getSubscriptionV3 reads a subscription through the v3 API. The v1 read
 // refuses any subscription with an item that converts usage into its
 // pricing unit (400 unit_config_not_representable: "only available via the
-// v3 API"), which a contract billing a customer's own unit-converted usage
-// rates has, so every read of a subscription's period or items goes through
+// v3 API"), which a plan with a customer's own unit-converted usage rates
+// has, so every read of a subscription's period or items goes through
 // v3.
 func (c *client) getSubscriptionV3(ctx context.Context, subscriptionID string) (omv3.BillingSubscription, error) {
 	var sub omv3.BillingSubscription

@@ -15,7 +15,7 @@ import (
 )
 
 // FeeEnd is a fee a subscription stops charging once its last period is
-// over: a contract fee that runs for a set number of periods
+// over: a fee that runs for a set number of periods
 // (servicePricingRefs[].periods).
 type FeeEnd struct {
 	// ItemKey is the fee's subscription item key: its rate card key.

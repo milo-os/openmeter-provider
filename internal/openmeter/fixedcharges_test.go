@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
-	"time"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 )
@@ -16,7 +15,7 @@ import (
 const fixedChargesCustomer = CustomerID("01JCUSTOMER0000000000000000")
 
 // gatheringInvoiceJSON is a gathering invoice as OpenMeter lists it with
-// expand=lines, priced with live data: next month's contract fee, a usage
+// expand=lines, priced with live data: next month's fee, a usage
 // line, and a deleted flat line. The setup fee and first month are already
 // invoiced (OpenMeter invoices in-advance fees as soon as they're due).
 const gatheringInvoiceJSON = `{
@@ -113,31 +112,6 @@ func TestDraftInvoice(t *testing.T) {
 	}
 }
 
-func TestDiscountedAmount(t *testing.T) {
-	for _, tc := range []struct {
-		amount     string
-		percentage int32
-		want       string
-	}{
-		{"1500.00", 0, "1500.00"},
-		{"1000", 10, "900.00"},
-		{"99.99", 15, "84.99"}, // 84.9915
-		{"0.05", 50, "0.03"},   // 0.025 rounds away from zero
-		{"1000.00", 100, "0.00"},
-	} {
-		got, err := DiscountedAmount(tc.amount, tc.percentage)
-		if err != nil || got != tc.want {
-			t.Errorf("DiscountedAmount(%s, %d) = %q, %v; want %q", tc.amount, tc.percentage, got, err, tc.want)
-		}
-	}
-	if _, err := DiscountedAmount("1000", 101); err == nil {
-		t.Error("a discount over 100%: want an error")
-	}
-	if _, err := DiscountedAmount("lots", 10); err == nil {
-		t.Error("an invalid amount: want an error")
-	}
-}
-
 func TestMultiplyAmount(t *testing.T) {
 	for _, tc := range []struct {
 		amount   string
@@ -188,28 +162,5 @@ func TestDecimals(t *testing.T) {
 	}
 	if _, err := AmountBeforeTax(om.InvoiceTotals{Total: "lots"}); err == nil {
 		t.Error("an invalid total: want an error")
-	}
-}
-
-func TestProrateAmount(t *testing.T) {
-	day := 24 * time.Hour
-	for _, tc := range []struct {
-		amount      string
-		part, whole time.Duration
-		want        string
-	}{
-		{"300.00", 16 * day, 30 * day, "160.00"},
-		{"1000.00", 13 * day, 30 * day, "433.33"},
-		{"1000.00", 2 * day, 3 * day, "666.67"},
-		{"300.00", 30 * day, 30 * day, "300.00"},
-		{"300.00", 31 * day, 30 * day, "300.00"},
-	} {
-		got, err := ProrateAmount(tc.amount, tc.part, tc.whole)
-		if err != nil || got != tc.want {
-			t.Errorf("ProrateAmount(%s, %s, %s) = %q, %v; want %q", tc.amount, tc.part, tc.whole, got, err, tc.want)
-		}
-	}
-	if _, err := ProrateAmount("1.00", day, 0); err == nil {
-		t.Error("a zero whole period: no error")
 	}
 }

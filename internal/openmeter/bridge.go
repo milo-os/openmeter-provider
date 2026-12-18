@@ -144,9 +144,6 @@ func (c *client) bridgePlan(ctx context.Context, desired DesiredSubscription, st
 		at = now
 	}
 	anchor := subscriptionAnchor(step.target)
-	if desired.MoveAnchor && desired.BillingAnchor != nil {
-		anchor = *desired.BillingAnchor
-	}
 	periodFrom := alignedPeriodStart(anchor, at)
 	from := latest(periodFrom, chainStart(step.target, subs, periodFrom))
 	if !from.Before(at.Add(-time.Second)) {

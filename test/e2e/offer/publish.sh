@@ -46,7 +46,7 @@ if [ "$step" = "snapshot" ] || [ "$step" = "all" ]; then
     # here to match billing's internal/controller/offer_controller.go. Upstream Offer
     # resolution is covered in the billing repository.
     discount=$(echo "$refs" | jq -c --argjson od "$offer_discount" ".[$i].discount // \$od")
-    # The ref's contract terms are copied as they are, as billing's
+    # The ref's terms are copied as they are, as billing's
     # snapshot does: quantity, billingTiming and periods.
     terms=$(echo "$refs" | jq -c ".[$i] | {quantity, billingTiming, periods} | with_entries(select(.value != null))")
     snapshot=$(echo "$snapshot" | jq -c --argjson sp "$sp" --argjson disc "$discount" --argjson terms "$terms" \

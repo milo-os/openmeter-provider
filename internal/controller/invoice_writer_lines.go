@@ -22,7 +22,7 @@ const maxStripeInvoiceLines = 250
 
 // invoiceWriterLines builds the StripeInvoice lines for inv from its own:
 //
-//   - A line from the account's contract or usage becomes one Stripe line
+//   - A line from the account's fees or usage becomes one Stripe line
 //     per detailed line OpenMeter worked out for it: one for a fee, one per
 //     tier of usage. Its pricing is the ServicePricing its rate card's
 //     description names (see offer_mapping.go), so the Stripe line is that
@@ -32,11 +32,11 @@ const maxStripeInvoiceLines = 250
 //     built: charges have been removed, and the line doesn't say what it's
 //     for. Billing puts lines staff add on the invoices it builds.
 //   - A contract fee's catch-up line (datum_contract_catch_up: the days
-//     before its subscription started, see contract_catchup.go) is folded
-//     into the fee's first-period line when it runs on from it and neither
-//     is discounted, so the fee's first period is one line from the
-//     contract's start. Otherwise it's a line of its own, under the fee's
-//     pricing.
+//     before its subscription started, which the provider no longer adds,
+//     see openmeter/catchup.go) is folded into the fee's first-period line
+//     when it runs on from it and neither is discounted, so the fee's first
+//     period is one line from the contract's start. Otherwise it's a line
+//     of its own, under the fee's pricing.
 //
 // A detailed line with nothing to bill is left off. When a line can't be
 // built, held says why: the invoice waits until someone looks.
@@ -144,8 +144,8 @@ func foldCatchUps(lines, catchUps []stripev1alpha1.StripeInvoiceLine) []stripev1
 	return lines
 }
 
-// usageWriterLines builds the Stripe lines for one of the account's
-// contract or usage lines: one per detailed line with something to bill.
+// usageWriterLines builds the Stripe lines for one of the account's fee or
+// usage lines: one per detailed line with something to bill.
 func usageWriterLines(line om.InvoiceLine, supplyDates map[string]billingv1alpha1.ServicePeriod) ([]stripev1alpha1.StripeInvoiceLine, string) {
 	var details []om.InvoiceDetailedLine
 	if line.Children != nil {
@@ -186,8 +186,8 @@ func usageWriterLines(line om.InvoiceLine, supplyDates map[string]billingv1alpha
 				lineMetadataOpenMeterLine:  line.Id,
 			},
 		}
-		// A one-time contract fee's supply date, when the contract gives
-		// one, is its line's period, whatever OpenMeter's is.
+		// A one-time fee's supply date, when its service has one, is its
+		// line's period, whatever OpenMeter's is.
 		if supply, ok := supplyDates[pricing]; ok {
 			if period, ok := supplyPeriod(supply); ok {
 				l.Period = period
@@ -203,16 +203,15 @@ func usageWriterLines(line om.InvoiceLine, supplyDates map[string]billingv1alpha
 	return out, ""
 }
 
-// feeSupplyDates are the supply dates of the account's one-time contract
-// fees, by pricing name, from billing's status.contract.
+// feeSupplyDates are the supply dates of the account's one-time services,
+// from billing's status.services, by the service's key. The writer looks
+// lines up by pricing name, which is the service's key unless the Offer
+// gave the line a key of its own.
 func feeSupplyDates(account *billingv1alpha1.BillingAccount) map[string]billingv1alpha1.ServicePeriod {
-	if account.Status.Contract == nil {
-		return nil
-	}
 	out := map[string]billingv1alpha1.ServicePeriod{}
-	for _, fee := range account.Status.Contract.Fees {
-		if fee.ChargeType == billingv1alpha1.ChargeTypeOneTime && fee.ServicePeriod != nil {
-			out[fee.Name] = *fee.ServicePeriod
+	for _, svc := range account.Status.Services {
+		if svc.ChargeType == billingv1alpha1.ChargeTypeOneTime && svc.ServicePeriod != nil {
+			out[svc.Key] = *svc.ServicePeriod
 		}
 	}
 	return out
@@ -258,8 +257,8 @@ const (
 
 // quantityAndUnit is the Stripe line's quantity and unit price. OpenMeter's
 // own are used when they multiply out to its amount, to the cent; a fee
-// prorated or folded into one price (a contract's quantity is part of its
-// flat price) becomes one of its amount.
+// prorated or folded into one price (a fee's quantity is part of its flat
+// price) becomes one of its amount.
 //
 // The quantity is printed on the invoice, and metered usage converted
 // between units carries twenty-odd decimal places. Once OpenMeter's own

@@ -39,7 +39,7 @@ func TestBuildOfferMapping_OnePricingAtTwoLocations(t *testing.T) {
 		t.Errorf("rate cards %q for %s and %q for %s, want two keys, for 2000.00 and 1000.00", first.Key, firstPrice.Amount, second.Key, secondPrice.Amount)
 	}
 	start := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
-	ends, _ := feeEnds(offer, start, 0)
+	ends, _ := feeEnds(offer, start)
 	if len(ends) != 2 || ends[0].ItemKey != first.Key || !ends[0].EndsAt.Equal(start.AddDate(0, 3, 0)) ||
 		ends[1].ItemKey != second.Key || !ends[1].EndsAt.Equal(start.AddDate(0, 6, 0)) {
 		t.Errorf("fee ends = %+v, want %s in 3 months and %s in 6", ends, first.Key, second.Key)
@@ -59,26 +59,5 @@ func TestFlatFeeKeys(t *testing.T) {
 	got := flatFeeKeys([]billingv1alpha1.ServicePricingSnapshot{one, third, monthlyFee("rack-v1", "", "chi-1", 1)})
 	if got[0] != before || got[1] == before || got[2] == before || got[1] == got[2] {
 		t.Errorf("keys = %v, want the first %q and the others their own", got, before)
-	}
-}
-
-// A draft with one pricing at two locations previews both.
-func TestInvoiceRequest_PreviewsADraftAtTwoLocations(t *testing.T) {
-	objs := draftObjects()
-	for _, o := range objs {
-		if offer, ok := o.(*billingv1alpha1.Offer); ok {
-			offer.Spec.ServicePricingRefs = []billingv1alpha1.ServicePricingRef{
-				{Name: "draft-rack", Location: "dal-1", Quantity: 2}, {Name: "draft-rack", Location: "chi-1"},
-			}
-		}
-	}
-	r := newInvoiceRequestReconciler(t, &fakeInvoicingClient{}, append(objs, draftPreviewRequest(""))...)
-	ir, err := reconcileInvoiceRequest(r)
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	// 20% off two racks and one, at 200 each.
-	if len(ir.Status.Lines) != 2 || ir.Status.Lines[0].Amount != "320.00" || ir.Status.Lines[1].Amount != "160.00" || ir.Status.Total != "480.00" {
-		t.Errorf("lines = %+v, total %s; want 320.00 and 160.00", ir.Status.Lines, ir.Status.Total)
 	}
 }

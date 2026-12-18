@@ -33,15 +33,9 @@ import (
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
 
-const (
-	testInvoiceRequest = "acct-preview"
-	contractOfferName  = "acme-bare-metal"
-)
+const testInvoiceRequest = "acct-preview"
 
-var (
-	invoiceRequestNow = time.Date(2026, time.November, 2, 10, 0, 0, 0, time.UTC)
-	contractStart     = time.Date(2026, time.November, 18, 0, 0, 0, 0, time.UTC)
-)
+var invoiceRequestNow = time.Date(2026, time.November, 2, 10, 0, 0, 0, time.UTC)
 
 // fakeInvoicingClient serves the OpenMeter calls the InvoiceRequest
 // controller makes.
@@ -75,30 +69,6 @@ func (f *fakeInvoicingClient) UpcomingFixedCharges(context.Context, openmeter.Cu
 func flatLine(name, total string, from, to time.Time) om.InvoiceLine {
 	return om.InvoiceLine{Id: name, Name: name, Currency: "USD", Period: om.Period{From: from, To: to},
 		Totals: om.InvoiceTotals{Total: total, TaxesExclusiveTotal: "0"}}
-}
-
-// contractOffer is a bare metal contract: a setup fee, and a monthly fee
-// with a 10% discount, plus usage that a first invoice doesn't carry.
-func contractOffer() *billingv1alpha1.Offer {
-	return &billingv1alpha1.Offer{
-		ObjectMeta: metav1.ObjectMeta{Name: contractOfferName},
-		Spec: billingv1alpha1.OfferSpec{
-			LaunchStage: billingv1alpha1.OfferLaunchStageGA,
-			ServicePricings: []billingv1alpha1.ServicePricingSnapshot{
-				{Name: "setup-fee", Spec: billingv1alpha1.ServicePricingSpec{
-					DisplayName: "Server installation", ChargeType: billingv1alpha1.ChargeTypeOneTime, Amount: "1500.00"}},
-				{Name: "monthly-fee", Discount: &billingv1alpha1.Discount{Percentage: 10}, Spec: billingv1alpha1.ServicePricingSpec{
-					DisplayName: "Dedicated server", ChargeType: billingv1alpha1.ChargeTypeRecurring, Amount: "1000.00"}},
-				{Name: "cpu", Spec: billingv1alpha1.ServicePricingSpec{ChargeType: billingv1alpha1.ChargeTypeUsage}},
-			},
-		},
-	}
-}
-
-func contractEntitlementFor(startsAt time.Time) *billingv1alpha1.BillingEntitlement {
-	be := testEntitlement(testBEName, contractOfferName)
-	be.Spec.Contract = &billingv1alpha1.BillingContract{StartsAt: metav1.NewTime(startsAt)}
-	return be
 }
 
 func usdAccount() *billingv1alpha1.BillingAccount {
@@ -158,96 +128,8 @@ func assertCompleted(t *testing.T, ir *billingv1alpha1.InvoiceRequest, phase bil
 	return c
 }
 
-func TestInvoiceRequest_PreviewBeforeTheContractStarts(t *testing.T) {
-	omc := &fakeInvoicingClient{}
-	r := newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), contractEntitlementFor(contractStart),
-		invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
-
-	ir, err := reconcileInvoiceRequest(r)
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	c := assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
-	if c.Message != "The first invoice, sent when the contract starts on 2026-11-18. Tax isn't included: stripe-provider isn't installed" {
-		t.Errorf("message = %q", c.Message)
-	}
-	if omc.calls != 0 {
-		t.Errorf("called OpenMeter %d times before anything is subscribed", omc.calls)
-	}
-
-	// The setup fee, and the first month after its 10% discount; not usage.
-	st := ir.Status
-	if st.Total != "2400.00" || st.CurrencyCode != "USD" || len(st.Lines) != 2 {
-		t.Fatalf("status = %+v, want two USD lines totalling 2400.00", st)
-	}
-	setup, monthly := st.Lines[0], st.Lines[1]
-	if setup.Description != "Server installation" || setup.Amount != "1500.00" || setup.Period != nil {
-		t.Errorf("setup line = %+v, want 1500.00 with no period", setup)
-	}
-	if monthly.Description != "Dedicated server" || monthly.Amount != "900.00" || monthly.Period == nil ||
-		!monthly.Period.Start.Time.Equal(contractStart) ||
-		!monthly.Period.End.Time.Equal(time.Date(2026, time.December, 17, 23, 59, 59, 0, time.UTC)) {
-		t.Errorf("monthly line = %+v, want 900.00 for 18 November to 17 December", monthly)
-	}
-}
-
-// A contract billed on the invoice day previews its first period up to the
-// next invoice day, prorated before the discount.
-func TestInvoiceRequest_PreviewProratesAContractBilledOnTheInvoiceDay(t *testing.T) {
-	be := contractEntitlementFor(contractStart)
-	be.Spec.Contract.BillingDay = billingv1alpha1.ContractBillingDayInvoiceDay
-	omc := &fakeInvoicingClient{}
-	r := newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), be,
-		invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
-	ir, err := reconcileInvoiceRequest(r)
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-
-	// 18 November to 1 December is 13 of November's 30 days: 1000.00 ×
-	// 13/30 = 433.33, less 10%.
-	st := ir.Status
-	if st.Total != "1890.00" || len(st.Lines) != 2 {
-		t.Fatalf("status = %+v, want two lines totalling 1890.00", st)
-	}
-	if l := st.Lines[1]; l.Amount != "390.00" || l.Period == nil || !l.Period.Start.Time.Equal(contractStart) ||
-		!l.Period.End.Time.Equal(time.Date(2026, time.November, 30, 23, 59, 59, 0, time.UTC)) {
-		t.Errorf("monthly line = %+v, want 390.00 for 18 to 30 November", l)
-	}
-}
-
-// TestInvoiceRequest_PreviewChargesFeeQuantities: a fee charged more than
-// once is previewed as its amount times its quantity, before its discount,
-// named as the plan names it.
-func TestInvoiceRequest_PreviewChargesFeeQuantities(t *testing.T) {
-	offer := contractOffer()
-	offer.Spec.ServicePricings[1].Quantity = 3
-	offer.Spec.ServicePricings[0].Spec.PricingUnit = "server"
-	offer.Spec.ServicePricings[0].Quantity = 2
-
-	omc := &fakeInvoicingClient{}
-	r := newInvoiceRequestReconciler(t, omc, usdAccount(), offer, contractEntitlementFor(contractStart),
-		invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
-	ir, err := reconcileInvoiceRequest(r)
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-
-	// 2 × 1500.00 setup, and 3 × 1000.00 a month less 10%.
-	st := ir.Status
-	if st.Total != "5700.00" || len(st.Lines) != 2 {
-		t.Fatalf("status = %+v, want two lines totalling 5700.00", st)
-	}
-	if l := st.Lines[0]; l.Description != "Server installation: 2 server × $1500.00" || l.Amount != "3000.00" {
-		t.Errorf("setup line = %+v", l)
-	}
-	if l := st.Lines[1]; l.Description != "Dedicated server × 3" || l.Amount != "2700.00" {
-		t.Errorf("monthly line = %+v", l)
-	}
-}
-
-func TestInvoiceRequest_PreviewAfterTheStart(t *testing.T) {
-	started := contractEntitlementFor(time.Date(2026, time.November, 2, 0, 0, 0, 0, time.UTC))
+func TestInvoiceRequest_PreviewNextInvoice(t *testing.T) {
+	be := testEntitlement(testBEName, "test-offer")
 	draftLines := []om.InvoiceLine{
 		flatLine("Server installation", "1500", invoiceRequestNow, invoiceRequestNow),
 		flatLine("Dedicated server", "899.97", invoiceRequestNow, time.Date(2026, time.December, 2, 0, 0, 0, 0, time.UTC)),
@@ -258,7 +140,7 @@ func TestInvoiceRequest_PreviewAfterTheStart(t *testing.T) {
 			draft:    &om.Invoice{Id: "01JDRAFT", Currency: "USD", Lines: &draftLines},
 			upcoming: []om.InvoiceLine{flatLine("Dedicated server", "900", invoiceRequestNow, invoiceRequestNow.AddDate(0, 1, 0))},
 		}
-		r := newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), started, invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
+		r := newInvoiceRequestReconciler(t, omc, usdAccount(), be, invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
 
 		ir, err := reconcileInvoiceRequest(r)
 		if err != nil {
@@ -281,7 +163,7 @@ func TestInvoiceRequest_PreviewAfterTheStart(t *testing.T) {
 				flatLine("Dedicated server", "900", time.Date(2026, time.December, 2, 0, 0, 0, 0, time.UTC), time.Date(2027, time.January, 2, 0, 0, 0, 0, time.UTC)),
 			},
 		}
-		r := newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), started, invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
+		r := newInvoiceRequestReconciler(t, omc, usdAccount(), be, invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
 
 		ir, err := reconcileInvoiceRequest(r)
 		if err != nil {
@@ -297,7 +179,7 @@ func TestInvoiceRequest_PreviewAfterTheStart(t *testing.T) {
 		omc := &fakeInvoicingClient{upcoming: []om.InvoiceLine{
 			flatLine("Dedicated server", "900", time.Date(2026, time.December, 2, 0, 0, 0, 0, time.UTC), time.Date(2027, time.January, 2, 0, 0, 0, 0, time.UTC)),
 		}}
-		r := newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), started, invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
+		r := newInvoiceRequestReconciler(t, omc, usdAccount(), be, invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
 
 		ir, err := reconcileInvoiceRequest(r)
 		if err != nil {
@@ -309,7 +191,7 @@ func TestInvoiceRequest_PreviewAfterTheStart(t *testing.T) {
 		}
 	})
 
-	t.Run("nothing waiting, or no contract", func(t *testing.T) {
+	t.Run("nothing waiting", func(t *testing.T) {
 		omc := &fakeInvoicingClient{}
 		r := newInvoiceRequestReconciler(t, omc, usdAccount(), invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview))
 
@@ -381,45 +263,18 @@ func TestInvoiceRequest_Failures(t *testing.T) {
 	})
 }
 
-// usageOnlyOffer is a contract with nothing to invoice when it starts.
-func usageOnlyOffer() *billingv1alpha1.Offer {
-	offer := contractOffer()
-	offer.Spec.ServicePricings = offer.Spec.ServicePricings[2:]
-	return offer
-}
-
-// A contract billed only by usage has nothing to preview before it starts.
-func TestInvoiceRequest_PreviewBeforeAUsageOnlyContractStarts(t *testing.T) {
-	omc := &fakeInvoicingClient{}
-	ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, usageOnlyOffer(), usdAccount(),
-		contractEntitlementFor(contractStart), invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview)))
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	c := assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseSucceeded, billingv1alpha1.InvoiceRequestReasonSucceeded)
-	if omc.calls != 0 {
-		t.Errorf("called OpenMeter %d times before anything is subscribed", omc.calls)
-	}
-	if ir.Status.Total != "0" || len(ir.Status.Lines) != 0 || ir.Status.CurrencyCode != "USD" {
-		t.Errorf("status = %+v, want an empty preview", ir.Status)
-	}
-	if c.Message != `Offer "acme-bare-metal" has no one-time or recurring charges to invoice when the contract starts on 2026-11-18` {
-		t.Errorf("message = %q", c.Message)
-	}
-}
-
 // Billing previews the accounts it invoices, and every change of Offer:
 // OpenMeter would show an invoice nobody sends.
 func TestInvoiceRequest_LeavesBillingsPreviews(t *testing.T) {
 	invoiced := func(status metav1.ConditionStatus) *billingv1alpha1.BillingEntitlement {
-		be := testEntitlement(testBEName, contractOfferName)
+		be := testEntitlement(testBEName, "test-offer")
 		apimeta.SetStatusCondition(&be.Status.Conditions, metav1.Condition{
 			Type: billingv1alpha1.BillingEntitlementConditionInvoiceRun, Status: status, Reason: "Switched",
 		})
 		return be
 	}
 	change := invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview)
-	change.Spec.OfferChange = &billingv1alpha1.InvoiceRequestOfferChange{OfferRef: billingv1alpha1.OfferReference{Name: contractOfferName}}
+	change.Spec.OfferChange = &billingv1alpha1.InvoiceRequestOfferChange{OfferRef: billingv1alpha1.OfferReference{Name: "other-offer"}}
 	for name, tt := range map[string]struct {
 		be       *billingv1alpha1.BillingEntitlement
 		ir       *billingv1alpha1.InvoiceRequest
@@ -432,7 +287,7 @@ func TestInvoiceRequest_LeavesBillingsPreviews(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			omc := &fakeInvoicingClient{}
-			ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, usdAccount(), contractOffer(), tt.be, tt.ir.DeepCopy()))
+			ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, usdAccount(), tt.be, tt.ir.DeepCopy()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -444,4 +299,47 @@ func TestInvoiceRequest_LeavesBillingsPreviews(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A contract draft isn't previewed any more: the request fails, rather than
+// showing the account as it stands, unless it's billing's to answer.
+func TestInvoiceRequest_RefusesContractDrafts(t *testing.T) {
+	draft := func() *billingv1alpha1.InvoiceRequest {
+		ir := invoiceRequestObj(billingv1alpha1.InvoiceRequestModePreview)
+		ir.Spec.ContractDraft = &billingv1alpha1.InvoiceRequestContractDraft{
+			OfferRef: billingv1alpha1.OfferReference{Name: "draft-offer"},
+			StartsAt: metav1.NewTime(invoiceRequestNow),
+		}
+		return ir
+	}
+
+	t.Run("an account OpenMeter invoices", func(t *testing.T) {
+		omc := &fakeInvoicingClient{}
+		ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, omc, usdAccount(),
+			testEntitlement(testBEName, "test-offer"), draft()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseFailed, billingv1alpha1.InvoiceRequestReasonUnsupported)
+		if c.Message != "Contract drafts can't be previewed any more" {
+			t.Errorf("message = %q", c.Message)
+		}
+		if omc.calls != 0 || len(ir.Status.Lines) != 0 {
+			t.Errorf("asked OpenMeter %d times, lines %+v; want neither", omc.calls, ir.Status.Lines)
+		}
+	})
+
+	t.Run("an account billing invoices", func(t *testing.T) {
+		be := testEntitlement(testBEName, "test-offer")
+		apimeta.SetStatusCondition(&be.Status.Conditions, metav1.Condition{
+			Type: billingv1alpha1.BillingEntitlementConditionInvoiceRun, Status: metav1.ConditionTrue, Reason: "Switched",
+		})
+		ir, err := reconcileInvoiceRequest(newInvoiceRequestReconciler(t, &fakeInvoicingClient{}, usdAccount(), be, draft()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ir.Status.Phase != "" {
+			t.Errorf("status = %+v, want it left to billing", ir.Status)
+		}
+	})
 }

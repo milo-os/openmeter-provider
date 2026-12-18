@@ -11,10 +11,9 @@ import (
 )
 
 // EntitlementBillingAccountRefField and EntitlementOfferRefField index
-// BillingEntitlements by the billing account and Offers they reference
-// (offerRef, and a contract's term.offerAfterRef, which the account moves
-// onto at the contract's stop), so the BillingEntitlementReconciler can map
-// account and Offer events to the entitlements they affect.
+// BillingEntitlements by the billing account and Offer they reference, so
+// the BillingEntitlementReconciler can map account and Offer events to the
+// entitlements they affect.
 const (
 	EntitlementBillingAccountRefField = ".spec.billingAccountRef.name"
 	EntitlementOfferRefField          = ".spec.offerRef.name"
@@ -53,10 +52,5 @@ func entitlementOfferRef(obj client.Object) []string {
 	if !ok {
 		return nil
 	}
-	names := []string{be.Spec.OfferRef.Name}
-	if c := be.Spec.Contract; c != nil && c.Term != nil && c.Term.OfferAfterRef != nil &&
-		c.Term.OfferAfterRef.Name != be.Spec.OfferRef.Name {
-		names = append(names, c.Term.OfferAfterRef.Name)
-	}
-	return names
+	return []string{be.Spec.OfferRef.Name}
 }

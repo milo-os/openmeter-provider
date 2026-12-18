@@ -31,7 +31,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
-	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
@@ -42,17 +41,11 @@ const invoiceRequestControllerName = "invoicerequest"
 // this provider invoices, writing only status.
 //
 // OpenMeter invoices in-advance flat fees by itself as soon as they're due,
-// so a contract's setup fee and first month are invoiced, and sent, the
-// moment its subscription starts. There's nothing for staff to issue, so
-// Issue requests fail as Unsupported. A Preview shows what the account
-// will be invoiced next, for its fixed charges (its Offer's OneTime and
-// Recurring pricings):
-//
-//   - before a contract starts: the first invoice, worked out from the
-//     Offer and the contract's start date, so staff can check it before
-//     anything reaches the customer;
-//   - otherwise: the draft invoice waiting to be issued, if there is one,
-//     or else the charges waiting for later periods, priced by OpenMeter.
+// so there's nothing for staff to issue, and Issue requests fail as
+// Unsupported. A Preview shows what the account will be invoiced next, for
+// its fixed charges (its Offer's OneTime and Recurring pricings): the draft
+// invoice waiting to be issued, if there is one, or else the charges
+// waiting for later periods, priced by OpenMeter.
 //
 // A request is done once its phase is Succeeded or Failed; it's never
 // revisited after that.
@@ -62,20 +55,12 @@ type InvoiceRequestReconciler struct {
 	Recorder        record.EventRecorder
 	// Now returns the current time; time.Now when unset.
 	Now func() time.Time
-	// StripeInvoices is true when stripe-provider's StripeInvoice API is
-	// served, so first-invoice previews are worked out by Stripe, with tax.
-	// SetupWithManager sets it.
-	StripeInvoices bool
 }
 
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoicerequests,verbs=get;list;watch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoicerequests/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingaccounts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingentitlements,verbs=get;list;watch
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=offers,verbs=get;list;watch
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=servicepricings,verbs=get;list;watch
-// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeinvoices,verbs=get;list;watch;create
-// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripecustomers,verbs=get;list;watch
 
 // Reconcile fulfils a single InvoiceRequest.
 func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
@@ -100,7 +85,11 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	if ir.Spec.Mode != billingv1alpha1.InvoiceRequestModePreview {
 		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonUnsupported, fmt.Sprintf(
-			"%s isn't supported: OpenMeter invoices one-time and recurring charges by itself as soon as they're due, so a contract's first invoice is sent when it starts", ir.Spec.Mode))
+			"%s isn't supported: OpenMeter invoices one-time and recurring charges by itself as soon as they're due", ir.Spec.Mode))
+	}
+	if ir.Spec.ContractDraft != nil {
+		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonUnsupported,
+			"Contract drafts can't be previewed any more")
 	}
 
 	if ir.Status.Phase == "" {
@@ -118,20 +107,6 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 		}
 		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonFailed,
 			fmt.Sprintf("BillingAccount %q not found", ir.Spec.BillingAccountRef.Name))
-	}
-
-	if ir.Spec.ContractDraft != nil {
-		return r.previewContractDraft(ctx, &ir, &account)
-	}
-
-	be, err := r.entitlementFor(ctx, &account)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if be != nil && be.Spec.Contract != nil {
-		if startsAt := be.Spec.Contract.StartsAt.UTC(); r.now().Before(startsAt) {
-			return r.previewFirstInvoice(ctx, &ir, &account, be, startsAt)
-		}
 	}
 
 	customer, err := r.OpenMeterClient.GetCustomer(ctx, openmeter.CustomerKey(account.UID))
@@ -161,44 +136,11 @@ func (r *InvoiceRequestReconciler) billingAnswers(ctx context.Context, ir *billi
 	return apimeta.IsStatusConditionTrue(be.Status.Conditions, billingv1alpha1.BillingEntitlementConditionInvoiceRun), nil
 }
 
-// previewFirstInvoice works out a contract's first invoice before it
-// starts, from its Offer's flat pricings. Nothing is subscribed yet, so
-// OpenMeter has nothing to show; the charges are flat fees, priced here.
-func (r *InvoiceRequestReconciler) previewFirstInvoice(
-	ctx context.Context,
-	ir *billingv1alpha1.InvoiceRequest,
-	account *billingv1alpha1.BillingAccount,
-	be *billingv1alpha1.BillingEntitlement,
-	startsAt time.Time,
-) (ctrl.Result, error) {
-	var offer billingv1alpha1.Offer
-	if err := r.Get(ctx, types.NamespacedName{Name: be.Spec.OfferRef.Name}, &offer); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("get offer: %w", err)
-		}
-		return ctrl.Result{}, r.fail(ctx, ir, billingv1alpha1.InvoiceRequestReasonFailed,
-			fmt.Sprintf("Offer %q not found", be.Spec.OfferRef.Name))
-	}
-	starts := startsAt.Format(time.DateOnly)
-
-	invoiceDay := contractSetBillingDay(be.Spec.Contract, subscriptionBillingAnchor(account).Day())
-	charges, total, err := firstInvoiceCharges(&offer, startsAt, startsAt, invoiceDay)
-	if err != nil {
-		return ctrl.Result{}, r.fail(ctx, ir, billingv1alpha1.InvoiceRequestReasonFailed, err.Error())
-	}
-	if len(charges) == 0 {
-		return ctrl.Result{}, r.succeed(ctx, ir, account.Spec.CurrencyCode, nil, "0",
-			fmt.Sprintf("Offer %q has no one-time or recurring charges to invoice when the contract starts on %s", offer.Name, starts))
-	}
-	return r.previewFirstInvoiceResult(ctx, ir, account, charges, total,
-		fmt.Sprintf("The first invoice, sent when the contract starts on %s", starts))
-}
-
 // previewNextInvoice shows the draft invoice waiting to be issued, or else
 // the fixed charges waiting for later periods. A draft with nothing to pay is
-// passed over: moving an account onto a contract ends its old subscription,
-// whose last hours of usage wait in a draft for the collection period, often
-// at zero, while the contract's own fees have already been invoiced.
+// passed over: an account moved onto another plan leaves its old
+// subscription's last hours of usage in a draft for the collection period,
+// often at zero.
 func (r *InvoiceRequestReconciler) previewNextInvoice(
 	ctx context.Context,
 	ir *billingv1alpha1.InvoiceRequest,
@@ -254,154 +196,6 @@ func (r *InvoiceRequestReconciler) entitlementFor(ctx context.Context, account *
 		}
 	}
 	return nil, nil
-}
-
-// firstCharge is one charge on a contract's first invoice, with what a
-// Stripe preview of it needs.
-type firstCharge struct {
-	line billingv1alpha1.InvoiceRequestLine
-	// pricing is the ServicePricing charged.
-	pricing string
-	// name is the charge's name without its quantity, which Stripe shows
-	// itself.
-	name string
-	// quantity and unitAmount come to amountBeforeDiscount: the fee's
-	// quantity and amount, or, for a prorated first period, 1 and the
-	// prorated amount.
-	quantity, unitAmount, amountBeforeDiscount string
-	// discount is the percentage off, as a decimal string, or empty.
-	discount   string
-	start, end time.Time
-	// tax overrides the pricing's tax code, for a charge that gives its own.
-	tax *stripev1alpha1.StripeInvoiceLineTax
-	// note is for staff, kept on the Stripe line's metadata.
-	note string
-}
-
-// firstInvoiceCharges are the charges a contract starting at startsAt is
-// first invoiced for, with their total: each OneTime pricing, and the
-// first period of each Recurring one billed in advance (one billed in
-// arrears is invoiced when its period ends), each times its quantity and after
-// the Offer's discounts. A contract billed on a set day (invoiceDay above 0,
-// see contractSetBillingDay) has a first period that ends on each fee's
-// first billing date, prorated as OpenMeter prorates it. Names match the
-// Offer's plan (see addFlatFee). Usage isn't included.
-//
-// movedAt is when the account moves onto the contract: its start, or, for
-// one set after it starts, when it's set. Its first period then runs to the
-// first billing date after movedAt, charged from startsAt (see
-// contract_catchup.go), which can take in a period already over.
-func firstInvoiceCharges(offer *billingv1alpha1.Offer, startsAt, movedAt time.Time, invoiceDay int) ([]firstCharge, string, error) {
-	var charges []firstCharge
-	var amounts []string
-	for _, sp := range offer.Spec.ServicePricings {
-		if feeInArrears(sp) {
-			// Invoiced at the end of its first period, not when it starts.
-			continue
-		}
-		var period *billingv1alpha1.InvoicePeriod
-		var anchor time.Time
-		months := 0
-		end := startsAt
-		switch sp.Spec.ChargeType {
-		case billingv1alpha1.ChargeTypeOneTime:
-		case billingv1alpha1.ChargeTypeRecurring:
-			months = intervalMonths(sp.Spec.Interval)
-			anchor, end = firstPeriodEnd(sp.Spec.Interval, startsAt, latestTime(startsAt, movedAt), invoiceDay)
-			period = &billingv1alpha1.InvoicePeriod{
-				Start: metav1.NewTime(startsAt),
-				End:   metav1.NewTime(end.Add(-time.Second)),
-			}
-		default:
-			continue
-		}
-		var percentage int32
-		if sp.Discount != nil {
-			percentage = sp.Discount.Percentage
-		}
-		quantity := feeQuantity(sp)
-		charged, err := openmeter.MultiplyAmount(sp.Spec.Amount, quantity)
-		if err != nil {
-			return nil, "", fmt.Errorf("service pricing %q: %w", sp.Name, err)
-		}
-		c := firstCharge{
-			pricing: sp.Name, name: lineName(sp),
-			quantity: fmt.Sprint(quantity), unitAmount: sp.Spec.Amount,
-			start: startsAt, end: startsAt,
-		}
-		if percentage > 0 {
-			c.discount = fmt.Sprint(percentage)
-		}
-		if period != nil {
-			c.end = period.End.Time
-		}
-		// A one-time fee's supply date, when the contract gives one, is its
-		// line's period, as on the invoice the writer writes.
-		if sp.Spec.ChargeType == billingv1alpha1.ChargeTypeOneTime && sp.ServicePeriod != nil {
-			if supply, ok := supplyPeriod(*sp.ServicePeriod); ok {
-				c.start, c.end = supply.Start.Time, supply.End.Time
-				period = &billingv1alpha1.InvoicePeriod{Start: supply.Start, End: supply.End}
-			}
-		}
-		if months > 0 {
-			first, err := openmeter.FirstPeriodCharge(charged, anchor, months, startsAt, end)
-			if err != nil {
-				return nil, "", fmt.Errorf("service pricing %q: %w", sp.Name, err)
-			}
-			if same, err := openmeter.SubtractAmounts(first, charged); err != nil {
-				return nil, "", fmt.Errorf("service pricing %q: %w", sp.Name, err)
-			} else if zero, _ := openmeter.IsZeroDecimal(same); !zero {
-				// A first period that isn't one whole period is charged as
-				// one price, so its unit price is the amount: quantity ×
-				// unit price must come to it.
-				charged = first
-				c.quantity, c.unitAmount = "1", charged
-			}
-		}
-		c.amountBeforeDiscount = charged
-		amount, err := openmeter.DiscountedAmount(charged, percentage)
-		if err != nil {
-			return nil, "", fmt.Errorf("service pricing %q: %w", sp.Name, err)
-		}
-		c.line = billingv1alpha1.InvoiceRequestLine{Description: feeName(sp), Period: period, Amount: amount}
-		charges = append(charges, c)
-		amounts = append(amounts, amount)
-	}
-	total, err := openmeter.AddDecimals(amounts...)
-	if err != nil {
-		return nil, "", fmt.Errorf("total: %w", err)
-	}
-	return charges, total, nil
-}
-
-// firstPeriodEnd is when the first period of a contract fee charged every
-// interval ends, for a contract starting at startsAt that the account moves
-// onto at movedAt: the first of its billing dates after movedAt, or after
-// startsAt when that's later. anchor is the date its billing dates are
-// counted from: startsAt, or, for a contract billed on a set day
-// (invoiceDay above 0), that day in January 2025, so quarterly and annual
-// fees bill in January, April, July and October, and January.
-func firstPeriodEnd(interval billingv1alpha1.ChargeInterval, startsAt, movedAt time.Time, invoiceDay int) (anchor, end time.Time) {
-	if invoiceDay > 0 {
-		end = nextBillingDate(movedAt, invoiceDay, interval)
-		if !end.After(movedAt) {
-			end = nextBillingDate(movedAt.Add(time.Second), invoiceDay, interval)
-		}
-		return billingAnchorOn(invoiceDay), end
-	}
-	for periods := int32(1); ; periods++ {
-		if end = feeEndsAt(startsAt, interval, periods); end.After(movedAt) {
-			return startsAt, end
-		}
-	}
-}
-
-// latestTime is the later of a and b.
-func latestTime(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
 }
 
 // requestLines maps OpenMeter invoice lines to an InvoiceRequest's, with
@@ -527,19 +321,8 @@ func (r *InvoiceRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("openmeter-provider") //nolint:staticcheck // SA1019: GetEventRecorder (events/v1) is a larger migration.
 	}
-	b := ctrl.NewControllerManagedBy(mgr).
+	return ctrl.NewControllerManagedBy(mgr).
 		Named(invoiceRequestControllerName).
-		For(&billingv1alpha1.InvoiceRequest{})
-	// Previews go through Stripe only where stripe-provider serves
-	// StripeInvoice; elsewhere they're the provider's own, without tax.
-	sigvk := stripev1alpha1.GroupVersion.WithKind("StripeInvoice")
-	if _, err := mgr.GetRESTMapper().RESTMapping(sigvk.GroupKind(), sigvk.Version); err == nil {
-		r.StripeInvoices = true
-		b = b.Owns(&stripev1alpha1.StripeInvoice{})
-	} else if !apimeta.IsNoMatchError(err) {
-		return fmt.Errorf("look up %s: %w", sigvk, err)
-	} else {
-		mgr.GetLogger().Info("stripe-provider's StripeInvoice API isn't served, so invoice previews don't include tax", "kind", sigvk.String())
-	}
-	return b.Complete(r)
+		For(&billingv1alpha1.InvoiceRequest{}).
+		Complete(r)
 }
