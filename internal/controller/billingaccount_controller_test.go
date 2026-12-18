@@ -771,7 +771,7 @@ func TestReconcile_SyncFailedOnlyWhenTheFailureChanges(t *testing.T) {
 
 // For a few minutes after one of the account's subscriptions is created or
 // changed, a synced account is checked every subscriptionChangeRecheckAfter,
-// so an invoice OpenMeter issues straight away (a contract's one-time fee)
+// so an invoice OpenMeter issues straight away (a one-time fee)
 // reaches Milo within seconds; otherwise every syncedRequeueAfter.
 func TestReconcile_RechecksSoonAfterSubscriptionChange(t *testing.T) {
 	now := time.Date(2026, time.November, 12, 18, 50, 0, 0, time.UTC)

@@ -1,9 +1,7 @@
 #!/bin/bash
 # The account has one live subscription, on the pay-as-you-go plan, and
 # nothing to pay: a usage plan bills in arrears, so it charges nothing up
-# front. An invoice with nothing on it is allowed: when restart-today.sh
-# deletes the entitlement, its subscription is canceled and OpenMeter
-# invoices the last period's usage, which is none.
+# front. An invoice with nothing on it is allowed.
 . ./lib.sh
 
 customer=$(kubectl get billingaccount "$ACCOUNT" -n "$NS" -o jsonpath='{.metadata.uid}')

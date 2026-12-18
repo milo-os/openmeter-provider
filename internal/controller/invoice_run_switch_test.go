@@ -6,15 +6,54 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
+
+// stopFake adds the calls the switch makes, to cancel the subscription at
+// the switch date, to fakeSubscriptionClient.
+type stopFake struct {
+	*fakeSubscriptionClient
+	schedule  openmeter.ContractStopSchedule
+	scheduled []time.Time
+	subs      []om.Subscription
+	listErr   error
+}
+
+func (f *stopFake) ScheduleContractStop(_ context.Context, _ openmeter.CustomerKey, stop time.Time) (openmeter.ContractStopSchedule, error) {
+	f.calls = append(f.calls, "ScheduleContractStop")
+	f.scheduled = append(f.scheduled, stop)
+	return f.schedule, nil
+}
+
+func (f *stopFake) ListSubscriptions(context.Context, openmeter.CustomerKey) ([]om.Subscription, error) {
+	f.calls = append(f.calls, "ListSubscriptions")
+	return f.subs, f.listErr
+}
+
+func newStopReconciler(t *testing.T, be *billingv1alpha1.BillingEntitlement, account *billingv1alpha1.BillingAccount) (*BillingEntitlementReconciler, *stopFake, *record.FakeRecorder) {
+	t.Helper()
+	r, omc, rec := newEntitlementReconciler(t, be, account, cpuOffer())
+	fake := &stopFake{fakeSubscriptionClient: omc}
+	r.OpenMeterClient = fake
+	return r, fake, rec
+}
+
+// stopEvents returns the events recorded so far, one per entry.
+func stopEvents(rec *record.FakeRecorder) []string {
+	if all := drainEvents(rec); all != "" {
+		return strings.Split(all, "\n")
+	}
+	return nil
+}
 
 var testSwitchDate = time.Date(2027, time.January, 15, 0, 0, 0, 0, time.UTC)
 
@@ -47,24 +86,6 @@ func TestBillingEntitlement_InvoiceRunSwitch(t *testing.T) {
 		}
 		if want := untilJustAfter(testSwitchDate, now); res.RequeueAfter != want {
 			t.Errorf("RequeueAfter = %s, want just after the switch date (%s)", res.RequeueAfter, want)
-		}
-	})
-
-	t.Run("a contract set to stop is left to billing", func(t *testing.T) {
-		be := stoppingEntitlement()
-		be.Annotations[InvoiceRunSwitchDateAnnotation] = "2027-01-15"
-		r, omc, _ := newStopReconciler(t, be, payingAccount())
-		r.Now = func() time.Time { return testSwitchDate.AddDate(0, 0, -5) }
-		omc.schedule = openmeter.ContractStopSchedule{AlreadyScheduled: true, Subscription: &om.Subscription{Id: "sub-1"}}
-
-		reconcileEntitlement(t, r, testBEName)
-
-		if len(omc.scheduled) != 1 || !omc.scheduled[0].Equal(testSwitchDate) {
-			t.Fatalf("scheduled = %v, want only the switch date, not the contract's stop", omc.scheduled)
-		}
-		got, _ := getEntitlement(t, r, testBEName)
-		if _, ok := got.Annotations[ContractStopAtAnnotation]; ok {
-			t.Errorf("annotations = %v, want no contract stop recorded", got.Annotations)
 		}
 	})
 
@@ -248,25 +269,6 @@ func TestBillingEntitlement_BillingInvoicesNewAccounts(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("a stopped contract moves onto the offer it stops to", func(t *testing.T) {
-		r, omc, _ := newStopReconciler(t, stoppingEntitlement(), payingAccount())
-		r.Now = func() time.Time { return testStop.Add(time.Hour) }
-		r.BillingInvoicesNewAccounts = true
-		be, _ := getEntitlement(t, r, testBEName)
-		be.Annotations[ContractStopAtAnnotation] = testStop.Format(time.RFC3339)
-		if err := r.Update(context.Background(), be); err != nil {
-			t.Fatal(err)
-		}
-		stopped := testStop
-		omc.subs = []om.Subscription{{Id: "sub-1", ActiveTo: &stopped}}
-
-		reconcileEntitlement(t, r, testBEName)
-
-		if len(omc.ensureCalls) != 1 || omc.ensureCalls[0].PlanKey != planKeyForOffer(paygOffer()) {
-			t.Fatalf("calls = %v, want it subscribed to payg", omc.calls)
-		}
-	})
 
 	t.Run("not knowing isn't having none", func(t *testing.T) {
 		r, omc, _ := newStopReconciler(t, testEntitlement(testBEName, "test-offer"), payingAccount())

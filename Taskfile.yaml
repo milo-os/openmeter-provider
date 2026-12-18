@@ -719,7 +719,7 @@ tasks:
       - KUBECONFIG={{.TEST_INFRA_KUBECONFIG}} TEST_INFRA_CLUSTER_NAME={{.TEST_INFRA_CLUSTER_NAME}} bash test/timetravel/setup.sh
 
   timetravel:e2e:
-    desc: 'Run the time-travel chainsaw suites (test/timetravel) on a cluster set up with timetravel:setup, e.g. `task timetravel:e2e -- contract`.'
+    desc: 'Run the time-travel chainsaw suites (test/timetravel) on a cluster set up with timetravel:setup, e.g. `task timetravel:e2e -- <suite>`.'
     deps:
       - task: install-go-tool
         vars:

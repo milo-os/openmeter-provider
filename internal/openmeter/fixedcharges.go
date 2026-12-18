@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
-	"time"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 )
@@ -16,9 +15,9 @@ import (
 // Fixed charges are a customer's OneTime and Recurring ServicePricings:
 // flat fees. These helpers back InvoiceRequest previews. OpenMeter invoices
 // in-advance flat fees on its own as soon as they're due (its subscription
-// sync invoices any pending line billable now), so a contract's setup fee
-// and first month are invoiced the moment its subscription starts, and
-// only later periods are ever left pending.
+// sync invoices any pending line billable now), so a setup fee and first
+// month are invoiced the moment a subscription starts, and only later
+// periods are ever left pending.
 
 // UpcomingFixedCharges returns the flat-fee lines on the customer's
 // gathering invoice, priced by OpenMeter with live data: their totals
@@ -119,56 +118,6 @@ func isFlatFee(line om.InvoiceLine) bool {
 	}
 	kind, err := price.Discriminator()
 	return err == nil && kind == string(om.FlatPriceWithPaymentTermTypeFlat)
-}
-
-// DiscountedAmount is a flat fee after a percentage discount, rounded to
-// the cent as OpenMeter rounds USD amounts (half away from zero). Flat fees
-// need no rating beyond that, so a contract's first invoice can be worked
-// out without OpenMeter: its invoice simulation, the natural tool, rejects
-// every line in this version ("invalid line engine type").
-func DiscountedAmount(amount string, percentage int32) (string, error) {
-	r, _, err := parseDecimal(amount)
-	if err != nil {
-		return "", err
-	}
-	if percentage < 0 || percentage > 100 {
-		return "", fmt.Errorf("discount percentage %d must be between 0 and 100", percentage)
-	}
-	r.Mul(r, big.NewRat(int64(100-percentage), 100))
-	return roundCents(r), nil
-}
-
-// ProrateAmount returns the part of amount a period of part charges, when
-// the whole period of whole charges all of it, rounded to cents as
-// DiscountedAmount rounds. A part as long as the whole, or longer, charges
-// all of it.
-func ProrateAmount(amount string, part, whole time.Duration) (string, error) {
-	r, _, err := parseDecimal(amount)
-	if err != nil {
-		return "", err
-	}
-	if whole <= 0 {
-		return "", fmt.Errorf("period of %s must be positive", whole)
-	}
-	if part < whole {
-		r.Mul(r, big.NewRat(int64(max(part, 0)), int64(whole)))
-	}
-	return roundCents(r), nil
-}
-
-// roundCents rounds r to cents, half away from zero.
-func roundCents(r *big.Rat) string {
-	cents := new(big.Rat).Mul(r, big.NewRat(100, 1))
-	n, d := cents.Num(), cents.Denom()
-	q, m := new(big.Int).QuoRem(n, d, new(big.Int))
-	if new(big.Int).Mul(new(big.Int).Abs(m), big.NewInt(2)).Cmp(d) >= 0 {
-		if n.Sign() < 0 {
-			q.Sub(q, big.NewInt(1))
-		} else {
-			q.Add(q, big.NewInt(1))
-		}
-	}
-	return new(big.Rat).SetFrac(q, big.NewInt(100)).FloatString(2)
 }
 
 // MultiplyAmount returns a fee's amount times its quantity, with as many

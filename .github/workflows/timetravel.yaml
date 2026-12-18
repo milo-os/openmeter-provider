@@ -1,18 +1,18 @@
 name: Time-travel suites
 
 # Runs the test/timetravel chainsaw suites, which move OpenMeter's and the
-# provider's clock through a contract's months, on a kind cluster. They need
+# provider's clock through months of billing, on a kind cluster. They need
 # OpenMeter rebuilt with the clock (test/timetravel/openmeter/build.sh); the
 # image is cached between runs while the chart version and the patch stay
 # the same. Too slow to run on every pull request, so only changes to the
-# suites or the contract and subscription code run them, and anyone can run
-# them by hand.
+# suites or the subscription code run them, and anyone can run them by
+# hand.
 
 on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Suite in test/timetravel to run (e.g. contract, contract-stop), or empty for all'
+        description: 'Suite in test/timetravel to run, or empty for all'
         required: false
         default: ''
         type: string
@@ -24,7 +24,6 @@ on:
       - internal/openmeter/subscription*.go
       - internal/openmeter/contract*.go
       - internal/controller/billingentitlement*.go
-      - internal/controller/contract*.go
 
 permissions:
   contents: read

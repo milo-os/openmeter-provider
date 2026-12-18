@@ -58,22 +58,7 @@ const (
 	conditionReasonCustomerBillingNotReady = "CustomerBillingNotReady"
 	conditionReasonPlanNotPublished        = "PlanNotPublished"
 	conditionReasonMigrationScheduled      = "MigrationScheduled"
-	conditionReasonContractNotStarted      = "ContractNotStarted"
-	conditionReasonOfferChangeScheduled    = "OfferChangeScheduled"
 )
-
-// ContractStartedAnnotation records on a BillingEntitlement that its
-// account has been moved onto its contract, with the contract's start as
-// the value. From then on a change of offerRef amends the contract, and
-// takes effect at the end of the billing period, rather than moving the
-// account onto it there and then.
-const ContractStartedAnnotation = "openmeter.miloapis.com/contractStartedAt"
-
-// OfferChangeAtAnnotation records on a BillingEntitlement when an amendment
-// to its contract is due (RFC 3339): the end of the billing period it was
-// made in. A change that misses that boundary is made as soon as it can,
-// rather than a period late. Removed once the change is made.
-const OfferChangeAtAnnotation = "openmeter.miloapis.com/offerChangeAt"
 
 // Event reasons for fees that run for a set number of periods.
 const (
@@ -83,36 +68,6 @@ const (
 	// EventReasonFeeEndedLate: a fee was found still charging after its
 	// last period and removed then; the periods after need crediting.
 	EventReasonFeeEndedLate = "FeeEndedLate"
-	// EventReasonFeeEndedBeforeAmendment: an amended contract's
-	// subscription started with a fee whose last period was already over,
-	// as every amendment's plan has all the contract's fees, and it was
-	// removed at once.
-	EventReasonFeeEndedBeforeAmendment = "FeeEndedBeforeAmendment"
-)
-
-// ContractCatchUpAnnotation records on a BillingEntitlement that its
-// account moved onto its contract after the contract started, with the
-// OpenMeter subscription it moved onto as the value: the contract's
-// recurring fees are still to be charged for the days before that
-// subscription started (see contract_catchup.go). The value gains
-// ";invoiced" once the contract's first charges are invoiced, while fees
-// billed in arrears wait to be caught up. Removed once every fee is.
-const ContractCatchUpAnnotation = "openmeter.miloapis.com/contractCatchUp"
-
-// Event reasons for a contract the account moved onto after it started.
-const (
-	// EventReasonContractCatchUpCharged: the days between the contract's
-	// start and its subscription's were added to each recurring fee's
-	// first period.
-	EventReasonContractCatchUpCharged = "ContractCatchUpCharged"
-	// EventReasonContractCatchUpSeparate: a fee's first period was
-	// invoiced before its catch-up could join it, so the catch-up is
-	// invoiced on its own.
-	EventReasonContractCatchUpSeparate = "ContractCatchUpSeparate"
-	// EventReasonContractCatchUpSkipped: the account's previous plan
-	// already charged fixed fees for the days before the contract's
-	// subscription, so they aren't charged again.
-	EventReasonContractCatchUpSkipped = "ContractCatchUpSkipped"
 )
 
 // SubscriptionChangedAnnotation records on a BillingEntitlement when this
@@ -163,17 +118,6 @@ const (
 //   - BillingAccount deleting: the subscription is canceled, because
 //     OpenMeter refuses to delete a customer with live subscriptions and the
 //     account's own finalizer would otherwise never complete.
-//   - Contract starting later: nothing is subscribed until its start date,
-//     then the subscription bills on the contract's day of the month. An
-//     account moving onto a contract keeps its subscription until then, and
-//     changes plan and billing day on the start date.
-//   - offerRef switched on a started contract: the subscription changes
-//     plan at the end of its billing period, so each invoice carries one
-//     price.
-//   - Contract set to stop: the subscription is canceled at the stop in the
-//     contract's last month, and the account subscribed to the Offer it
-//     stops to from then; afterwards it's billed as an account without a
-//     contract (see contract_stop.go).
 type BillingEntitlementReconciler struct {
 	client.Client
 	OpenMeterClient openmeter.Client
@@ -245,18 +189,8 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	if done, err := r.reconcileNeverSubscribed(ctx, &be, customerKey); done {
 		return ctrl.Result{}, err
 	}
-	// A contract set to stop: canceled at the stop in its last month, then
-	// moved onto the Offer it stops to (see contract_stop.go).
-	if res, done, err := r.reconcileContractStop(ctx, logger, &be, &account, customerKey); done {
-		return res, err
-	}
-	// After the stop, the account is billed as one without a contract.
-	stopped := contractStopped(&be)
-	offerName := be.Spec.OfferRef.Name
-	if stopped {
-		offerName = stoppedOfferName(&be)
-	}
 
+	offerName := be.Spec.OfferRef.Name
 	var offer billingv1alpha1.Offer
 	if err := r.Get(ctx, types.NamespacedName{Name: offerName}, &offer); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -288,49 +222,10 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 			subscriptionMetadataBillingAccount: account.Name,
 			subscriptionMetadataOffer:          offer.Name,
 		},
+		BillingAnchor:   &anchor,
 		Now:             now,
-		PaymentNotReady: !accountCanPay(&account, &be),
+		PaymentNotReady: !accountCanPay(&account),
 	}
-	contractStarted := false
-	if contract := be.Spec.Contract; contract != nil && !stopped {
-		// OpenMeter can't start a subscription in the past, and a scheduled
-		// one can't be deleted cleanly (see nextSubscriptionStep), so a
-		// contract starting later is subscribed on the day it starts. An
-		// account already subscribed keeps that subscription until then.
-		// Billing only admits contracts starting today or later.
-		startsAt := contract.StartsAt.UTC()
-		if wait := startsAt.Sub(now); wait > 0 {
-			return r.syncWaiting(ctx, &be, conditionReasonContractNotStarted,
-				fmt.Errorf("the contract starts at %s, when the account is subscribed to its Offer", startsAt.Format(time.RFC3339)), wait)
-		}
-		// A contract bills on the day it starts, unless it bills on a set
-		// day, the account's invoice day or its own, with a prorated first
-		// period.
-		if day := contractSetBillingDay(contract, anchor.Day()); day > 0 {
-			anchor = billingAnchorOn(day)
-		} else {
-			anchor = startsAt
-		}
-		// Moving onto the contract changes plan at once and bills on the
-		// contract's day; once moved, a change amends the contract and waits
-		// for the end of the billing period.
-		_, contractStarted = be.Annotations[ContractStartedAnnotation]
-		desired.MoveAnchor = !contractStarted
-		desired.ChangeAtPeriodEnd = contractStarted
-		if !contractStarted {
-			desired.StartsAt = &startsAt
-			// A contract that started earlier is charged from its start: its
-			// subscription starts a little later, leaving time to add the
-			// days before as catch-up lines its first invoice carries.
-			if now.Sub(startsAt) > openmeter.ContractStartTolerance {
-				desired.LateStartLead = contractLateStartLead
-			}
-		}
-		if due, err := time.Parse(time.RFC3339, be.Annotations[OfferChangeAtAnnotation]); err == nil {
-			desired.ChangeDue = &due
-		}
-	}
-	desired.BillingAnchor = &anchor
 	state, err := r.OpenMeterClient.EnsureSubscription(ctx, desired)
 	if err != nil {
 		switch {
@@ -355,21 +250,6 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		return r.openMeterFailed(ctx, &be, fmt.Errorf("ensure subscription: %w", err))
 	}
 
-	if err := r.forgetUndoneContractStop(ctx, &be); err != nil {
-		return ctrl.Result{}, err
-	}
-	if be.Spec.Contract != nil && !stopped {
-		// Recorded before the contract counts as started, so a failure is
-		// retried: once started, the account is never moved onto it again.
-		if !contractStarted && state.ChangeAt == nil {
-			if err := r.recordContractCatchUp(ctx, &be, &offer, state.Current, now); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		if err := r.recordContractState(ctx, &be, state.ChangeAt); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
 	if state.Changed {
 		// Best effort: the next pass sees no change to record, so a failure
 		// here only means the account's invoices arrive at its next periodic
@@ -384,12 +264,6 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	requeueAfter := subscriptionResyncAfter
 	reason, msg := conditionReasonSynced, subscriptionMessage(state)
 	switch {
-	case state.ChangeAt != nil:
-		reason = conditionReasonOfferChangeScheduled
-		msg += fmt.Sprintf("; changes to Offer %q at the end of its billing period, %s",
-			offer.Name, state.ChangeAt.UTC().Format(time.RFC3339))
-		// Just after the boundary, so OpenMeter is in the new period too.
-		requeueAfter = min(requeueAfter, untilJustAfter(*state.ChangeAt, now))
 	case state.BridgedUntil != nil:
 		msg += fmt.Sprintf("; its tiered prices continue from the usage earlier in this billing period, "+
 			"and it moves onto the Offer's own plan when the period ends, %s",
@@ -398,27 +272,21 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 	case state.Pending != nil:
 		reason = conditionReasonMigrationScheduled
 	}
-	// A subscription that starts shortly (a contract's late start) is
-	// looked at again once it has, so the condition says it's active.
+	// A subscription that starts later is looked at again once it has, so
+	// the condition says it's active.
 	if state.Current.ActiveFrom.After(now) {
 		requeueAfter = min(requeueAfter, untilJustAfter(state.Current.ActiveFrom, now))
 	}
 	// Fees that run for a set number of periods are removed once their last
-	// period ends, by the terms of the Offer the subscription is on: while
-	// an amendment waits, which can be until the contract's anniversary,
-	// that's still the previous Offer, and its fees keep ending on time.
-	startsAt, invoiceDay := state.Current.ActiveFrom, 0
-	if be.Spec.Contract != nil && !stopped {
-		startsAt = be.Spec.Contract.StartsAt.Time
-		invoiceDay = contractSetBillingDay(be.Spec.Contract, subscriptionBillingAnchor(&account).Day())
-	}
+	// period ends, counted from the subscription's start, by the terms of the
+	// Offer the subscription is on.
 	subscribed, err := r.subscribedOffer(ctx, &offer, state.Current)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// A subscription that hasn't started yet (a contract's late start) has
-	// its fees ended once it has, on the pass just after its start.
-	if ends, names := feeEnds(subscribed, startsAt, invoiceDay); len(ends) > 0 && !state.Current.ActiveFrom.After(now) {
+	// A subscription that hasn't started yet has its fees ended once it has,
+	// on the pass just after its start.
+	if ends, names := feeEnds(subscribed, state.Current.ActiveFrom); len(ends) > 0 && !state.Current.ActiveFrom.After(now) {
 		ended, err := r.OpenMeterClient.EndFees(ctx, state.Current.Id, ends, now)
 		if err != nil {
 			return r.openMeterFailed(ctx, &be, fmt.Errorf("end fees after their periods: %w", err))
@@ -429,15 +297,6 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 				names[fee.ItemKey], fee.EndsAt.UTC().Format(time.RFC3339)))
 		}
 		for _, fee := range ended.RemovedLate {
-			if !fee.EndsAt.After(state.Current.ActiveFrom) {
-				// The fee ended before this subscription started: an
-				// amendment's plan has every fee of the contract, and
-				// OpenMeter can't leave one out when the plan changes.
-				r.event(&be, "Normal", EventReasonFeeEndedBeforeAmendment, fmt.Sprintf(
-					"%s's last period ended %s, before the amended contract took effect; it's been removed from the subscription",
-					names[fee.ItemKey], fee.EndsAt.UTC().Format(time.RFC3339)))
-				continue
-			}
 			r.event(&be, "Warning", EventReasonFeeEndedLate, fmt.Sprintf(
 				"%s should have stopped at %s and was still charging; it's been removed now, "+
 					"and any period charged after %s needs crediting",
@@ -445,16 +304,6 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		}
 		if ended.NextCheck != nil {
 			requeueAfter = min(requeueAfter, ended.NextCheck.Sub(now)+changeAtPeriodEndDelay)
-		}
-	}
-
-	if record := be.Annotations[ContractCatchUpAnnotation]; record != "" && be.Spec.Contract != nil && !stopped {
-		wait, err := r.chargeContractCatchUp(ctx, &be, &account, subscribed, record, now)
-		if err != nil {
-			return r.openMeterFailed(ctx, &be, fmt.Errorf("charge the days before the contract's subscription started: %w", err))
-		}
-		if wait > 0 {
-			requeueAfter = min(requeueAfter, wait)
 		}
 	}
 
@@ -470,9 +319,8 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 }
 
 // subscribedOffer is the Offer whose plan the subscription is on. That's
-// offer, unless the subscription hasn't changed to it yet (an amendment
-// waits for the end of the billing period): then it's the Offer the
-// subscription was made for, which its metadata names. If that Offer is
+// offer, unless the subscription isn't on its plan yet: then it's the Offer
+// the subscription was made for, which its metadata names. If that Offer is
 // gone, or the name no longer matches the subscription's plan, it's offer,
 // whose terms end the fees both Offers share.
 func (r *BillingEntitlementReconciler) subscribedOffer(ctx context.Context, offer *billingv1alpha1.Offer, current om.Subscription) (*billingv1alpha1.Offer, error) {
@@ -513,41 +361,12 @@ func untilJustAfter(t, now time.Time) time.Duration {
 // inside openmeter's periodChangeTolerance.
 const changeAtPeriodEndDelay = 5 * time.Second
 
-// recordContractState records on a contract's entitlement that the account
-// is on its contract, once it is (ContractStartedAnnotation), and when an
-// amendment is due, while one is (OfferChangeAtAnnotation).
-func (r *BillingEntitlementReconciler) recordContractState(ctx context.Context, be *billingv1alpha1.BillingEntitlement, changeAt *time.Time) error {
-	want := map[string]string{}
-	if _, started := be.Annotations[ContractStartedAnnotation]; started || changeAt == nil {
-		want[ContractStartedAnnotation] = be.Spec.Contract.StartsAt.UTC().Format(time.RFC3339)
+// latestTime is the later of a and b.
+func latestTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
 	}
-	if changeAt != nil {
-		want[OfferChangeAtAnnotation] = changeAt.UTC().Format(time.RFC3339)
-	}
-	base := be.DeepCopy()
-	changed := false
-	for _, key := range []string{ContractStartedAnnotation, OfferChangeAtAnnotation} {
-		value, ok := want[key]
-		current, has := be.Annotations[key]
-		switch {
-		case ok && (!has || current != value):
-			if be.Annotations == nil {
-				be.Annotations = map[string]string{}
-			}
-			be.Annotations[key] = value
-			changed = true
-		case !ok && has:
-			delete(be.Annotations, key)
-			changed = true
-		}
-	}
-	if !changed {
-		return nil
-	}
-	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("record the contract's state: %w", err)
-	}
-	return nil
+	return a
 }
 
 // recordSubscriptionChange records on the entitlement that its subscription
@@ -831,29 +650,15 @@ func (r *BillingEntitlementReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Complete(r)
 }
 
-// paymentReadyReasonArrangementScheduled is billing's PaymentReady reason
-// for an account whose payment terms haven't started yet.
-const paymentReadyReasonArrangementScheduled = "ArrangementScheduled"
-
 // accountCanPay reports whether the account can be subscribed: billing
 // reports it PaymentReady (a usable default payment method, or payment
 // terms), or it has payment terms. Terms count as soon as billing
-// publishes them on status.paymentArrangement. A contract's terms also
-// count while they're scheduled: a contract usually starts with its
-// terms, and waiting for billing to see them start could start the
-// contract late.
-func accountCanPay(account *billingv1alpha1.BillingAccount, be *billingv1alpha1.BillingEntitlement) bool {
+// publishes them on status.paymentArrangement.
+func accountCanPay(account *billingv1alpha1.BillingAccount) bool {
 	if hasInvoiceArrangement(account) {
 		return true
 	}
-	cond := apimeta.FindStatusCondition(account.Status.Conditions, billingv1alpha1.BillingAccountConditionPaymentReady)
-	if cond == nil {
-		return false
-	}
-	if cond.Status == metav1.ConditionTrue {
-		return true
-	}
-	return be.Spec.Contract != nil && cond.Status == metav1.ConditionFalse && cond.Reason == paymentReadyReasonArrangementScheduled
+	return apimeta.IsStatusConditionTrue(account.Status.Conditions, billingv1alpha1.BillingAccountConditionPaymentReady)
 }
 
 // paymentNotReadyError says why an account that can't pay isn't
@@ -869,24 +674,6 @@ func paymentNotReadyError(account *billingv1alpha1.BillingAccount) error {
 	return fmt.Errorf("BillingAccount %q is subscribed once it has a default payment method or payment terms; %s", account.Name, why)
 }
 
-// contractSetBillingDay is the day of the month a contract bills on when
-// that's a set day rather than the day it starts, with a prorated first
-// period: the account's invoiceDay for a contract billed on the invoice
-// day, or its own billingDayOfMonth. It's 0 for a contract billed on the day
-// it starts. Billing's validation.ContractSetBillingDay is the same.
-func contractSetBillingDay(contract *billingv1alpha1.BillingContract, invoiceDay int) int {
-	if contract == nil {
-		return 0
-	}
-	switch contract.BillingDay {
-	case billingv1alpha1.ContractBillingDayInvoiceDay:
-		return invoiceDay
-	case billingv1alpha1.ContractBillingDayDayOfMonth:
-		return int(contract.BillingDayOfMonth)
-	}
-	return 0
-}
-
 // billingAnchorOn is the billing anchor for subscriptions that bill on day
 // of the month: that day in January 2025 (see subscriptionBillingAnchor).
 func billingAnchorOn(day int) time.Time {
@@ -894,7 +681,7 @@ func billingAnchorOn(day int) time.Time {
 }
 
 // subscriptionBillingAnchor is the date the account's subscriptions bill
-// from, unless a contract sets it: its invoice day of the month, the 1st
+// from: its invoice day of the month, the 1st
 // under the standard terms, in January 2025. OpenMeter moves an anchor
 // back to the nearest cycle boundary before a subscription starts, so only
 // the day counts, and every plan bills monthly (usageBillingPeriod). The billing profile's anchored alignment

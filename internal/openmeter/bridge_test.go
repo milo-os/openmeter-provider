@@ -391,7 +391,7 @@ func TestEnsureSubscription_MidPeriodChangeGoesOntoABridge(t *testing.T) {
 			if err != nil {
 				t.Fatalf("switch to q: %v", err)
 			}
-			if state.Current.Plan.Key != bridgeKey || !state.Changed || state.ChangeAt != nil {
+			if state.Current.Plan.Key != bridgeKey || !state.Changed {
 				t.Fatalf("state = %+v, want changed onto %s", state, bridgeKey)
 			}
 			if state.BridgedUntil == nil || !state.BridgedUntil.Equal(boundary) {

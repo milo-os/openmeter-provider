@@ -246,8 +246,9 @@ type Client interface {
 	// item at the next billing cycle, and one found still charging after
 	// EndsAt it removes now. See fee_end.go.
 	EndFees(ctx context.Context, subscriptionID string, fees []FeeEnd, now time.Time) (FeeEndResult, error)
-	// ScheduleContractStop cancels the customer's subscription at a
-	// contract's stop, during the billing period that ends there. See
+	// ScheduleContractStop cancels the customer's subscription at stop,
+	// during the billing period that ends there. The invoice-run switch
+	// uses it to end the subscription at the switch date. See
 	// contract_stop.go.
 	ScheduleContractStop(ctx context.Context, customerKey CustomerKey, stop time.Time) (ContractStopSchedule, error)
 
@@ -276,24 +277,6 @@ type Client interface {
 	// deleted invoices, so a caller can tell "deleted" from "gone", each
 	// with its lines.
 	ListInvoicesIncludingDeleted(ctx context.Context, customerID CustomerID) ([]om.Invoice, error)
-
-	// InvoiceChargeLinesNow invoices pending lines now, together on an
-	// invoice of their own.
-	InvoiceChargeLinesNow(ctx context.Context, customerID CustomerID, lineIDs ...string) error
-
-	// Contract catch-up lines (see catchup.go).
-
-	// SubscriptionFeeLines returns the subscription's flat-fee lines on the
-	// customer's gathering invoice or a recent one.
-	SubscriptionFeeLines(ctx context.Context, customerID CustomerID, subscriptionID string) ([]FeeLineRef, error)
-	// OtherFeeLines returns the flat-fee lines other subscriptions of the
-	// customer hold for time between from and to.
-	OtherFeeLines(ctx context.Context, customerID CustomerID, subscriptionID string, from, to time.Time) ([]om.InvoiceLine, error)
-	// FindCatchUpLine finds the catch-up line with uid, or returns nil.
-	FindCatchUpLine(ctx context.Context, customerID CustomerID, uid string) (*ChargeLineRef, error)
-	// CreateCatchUpLine adds a catch-up line to the customer's gathering
-	// invoice.
-	CreateCatchUpLine(ctx context.Context, customerID CustomerID, line CatchUpLine) (ChargeLineRef, error)
 }
 
 // client is the concrete implementation of Client. Its methods are spread

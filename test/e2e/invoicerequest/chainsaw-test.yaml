@@ -4,39 +4,19 @@ metadata:
   name: invoicerequest
 spec:
   description: |
-    A bare metal contract end to end against a real OpenMeter instance,
-    for an account that starts on pay as you go:
+    InvoiceRequests end to end against a real OpenMeter instance, for an
+    account on pay as you go:
 
       - on pay as you go (usage only) the account is subscribed, and nothing
         is invoiced up front;
-      - moving it onto a contract starting tomorrow keeps it on pay as you
-        go until then, and a Preview works out the first invoice from the
-        Offer (setup fee and first month) without anything reaching
-        OpenMeter's invoices;
-      - Issue is unsupported: OpenMeter sends the first invoice itself;
-      - moving it onto a contract starting today ends pay as you go and
-        starts the contract's subscription shortly after, billing on today's
-        day of the month, and the setup fee and the whole first month, from
-        midnight, are invoiced together straight away;
-      - a Preview then shows what comes next, and OpenMeter already holds
-        next month's fee from the end of the billing period, so later
-        months need nobody;
-      - amending the started contract waits for the end of its billing
-        period, rather than changing the subscription straight away;
-      - once the amendment is due, the account is billed the amended
-        monthly charge on the same billing day, and the setup fee isn't
-        charged again. OpenMeter's clock can't move a month forward, so the
-        due date recorded on the entitlement is moved back instead, which
-        takes the provider's path for a period boundary it missed.
-
-    Not covered: a later month's invoice actually being issued, which needs
-    OpenMeter's clock to reach the next billing period.
+      - a Preview shows no one-time or recurring charges waiting;
+      - Issue is unsupported: OpenMeter invoices those charges itself.
 
     Billing's operator, webhooks and stripe-provider do not run in e2e: the
     Offer is published with ../offer/publish.sh and the payment method chain
     is fabricated with status patches, as in the billingentitlement suite.
-    The first invoice stays open, so the account is released with the
-    force-delete annotation at the end.
+    The account is released with the force-delete annotation at the end, in
+    case an invoice is still open.
   namespace: openmeter-system
   steps:
     - name: start the OpenMeter query pod
@@ -53,17 +33,13 @@ spec:
               status:
                 phase: Running
 
-    - name: publish the pay-as-you-go and contract Offers
+    - name: publish the pay-as-you-go Offer
       try:
         - apply:
             file: payg.yaml
-        - apply:
-            file: offer.yaml
         - script:
             timeout: 30s
-            content: |
-              bash ../offer/publish.sh e2e-ir-payg
-              bash ../offer/publish.sh e2e-ir-offer
+            content: bash ../offer/publish.sh e2e-ir-payg
         - assert:
             timeout: 60s
             resource:
@@ -71,16 +47,6 @@ spec:
               kind: Offer
               metadata:
                 name: e2e-ir-payg
-              status:
-                (conditions[?type == 'OpenMeterPlanSynced']):
-                  - status: "True"
-        - assert:
-            timeout: 60s
-            resource:
-              apiVersion: billing.miloapis.com/v1alpha1
-              kind: Offer
-              metadata:
-                name: e2e-ir-offer
               status:
                 (conditions[?type == 'OpenMeterPlanSynced']):
                   - status: "True"
@@ -125,7 +91,7 @@ spec:
       try:
         - script:
             timeout: 10s
-            content: bash entitlement.sh payg
+            content: bash entitlement.sh
         - assert:
             timeout: 60s
             resource:
@@ -140,103 +106,14 @@ spec:
             timeout: 70s
             content: bash expect-payg.sh
 
-    - name: moving it onto a contract starting tomorrow keeps pay as you go until then
-      try:
-        - script:
-            timeout: 10s
-            content: bash entitlement.sh tomorrow
-        - assert:
-            timeout: 60s
-            resource:
-              apiVersion: billing.miloapis.com/v1alpha1
-              kind: BillingEntitlement
-              metadata:
-                name: e2e-ir-entitlement
-              status:
-                (conditions[?type == 'OpenMeterSubscriptionSynced']):
-                  - status: "False"
-                    reason: ContractNotStarted
-        - script:
-            timeout: 70s
-            content: bash expect-payg.sh
-        - script:
-            timeout: 150s
-            content: bash preview-first-invoice.sh
-        - script:
-            timeout: 150s
-            content: bash issue-unsupported.sh
-
-    - name: moving it onto a contract starting today changes its plan and invoices it from midnight
-      try:
-        - script:
-            timeout: 150s
-            content: bash restart-today.sh
-        - assert:
-            # The account's status patch requeues the waiting entitlement.
-            timeout: 100s
-            resource:
-              apiVersion: billing.miloapis.com/v1alpha1
-              kind: BillingEntitlement
-              metadata:
-                name: e2e-ir-entitlement
-              status:
-                (conditions[?type == 'OpenMeterSubscriptionSynced']):
-                  - status: "True"
-        - script:
-            timeout: 70s
-            content: bash expect-subscription.sh
-        - script:
-            timeout: 100s
-            content: bash first-invoice.sh
-      catch:
-        # The first invoice may be open, which keeps the account from deleting.
-        - script:
-            content: bash release-account.sh
-
-    - name: a Preview then shows what comes next, and next month's fee is waiting
+    - name: a Preview shows nothing waiting, and Issue is unsupported
       try:
         - script:
             timeout: 150s
             content: bash preview-next-invoice.sh
         - script:
-            timeout: 90s
-            content: bash next-month.sh
-      catch:
-        - script:
-            content: bash release-account.sh
-
-    - name: amending the contract waits for the end of the billing period
-      try:
-        - apply:
-            file: offer-amended.yaml
-        - script:
-            timeout: 30s
-            content: bash ../offer/publish.sh e2e-ir-offer-amended
-        - assert:
-            timeout: 60s
-            resource:
-              apiVersion: billing.miloapis.com/v1alpha1
-              kind: Offer
-              metadata:
-                name: e2e-ir-offer-amended
-              status:
-                (conditions[?type == 'OpenMeterPlanSynced']):
-                  - status: "True"
-        - script:
-            timeout: 90s
-            content: bash amend.sh
-      catch:
-        - script:
-            content: bash release-account.sh
-
-    - name: once the amendment is due, the amended charge is billed and the setup fee isn't again
-      try:
-        - script:
-            timeout: 120s
-            content: bash amend-due.sh
-      catch:
-        - script:
-            content: bash release-account.sh
+            timeout: 150s
+            content: bash issue-unsupported.sh
 
     - name: clean up
       try:

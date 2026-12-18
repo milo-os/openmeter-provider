@@ -1,4 +1,4 @@
-# Pay as you go: the account's Offer before it moves onto a contract.
+# Pay as you go: the account's Offer.
 # Usage only, so its subscription bills in arrears and creates no invoice of
 # its own; OpenMeter still requires the customer to be invoiceable.
 apiVersion: billing.miloapis.com/v1alpha1

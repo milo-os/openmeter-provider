@@ -25,7 +25,7 @@ import (
 // OpenMeter bills everything before it, and billing everything from it.
 //
 // So from the moment an account switches, its subscription is left as it
-// is, except to cancel it at the switch date, as for a contract's stop.
+// is, except to cancel it at the switch date.
 // OpenMeter's last invoice, on the switch date, then bills the month in
 // arrears and nothing in advance, and nothing it billed before is
 // credited. After the switch date the account has no subscription, and
@@ -35,8 +35,8 @@ import (
 // account that has never had a subscription never gets one, and there's
 // nothing to split: billing takes it as its own from the start once this
 // reports NeverSubscribed. One whose subscription has ended isn't new.
-// OpenMeter has invoiced it, so it's converged as any other, onto the Offer
-// its contract stopped to, say, until billing switches it.
+// OpenMeter has invoiced it, so it's converged as any other until billing
+// switches it.
 //
 // An account can also be split on a day that isn't an OpenMeter billing
 // day, when staff ask for it (EndOnSwitchDateAnnotation). OpenMeter only

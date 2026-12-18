@@ -484,9 +484,10 @@ func TestInvoiceWriter_UsesAOneTimeFeesSupplyDate(t *testing.T) {
 	h := newWriterHarness(t)
 	var account billingv1alpha1.BillingAccount
 	_ = h.k8s.Get(context.Background(), client.ObjectKeyFromObject(h.acc), &account)
-	account.Status.Contract = &billingv1alpha1.BillingAccountContract{Fees: []billingv1alpha1.BillingAccountContractFee{
-		{Name: "rack-v1", ChargeType: billingv1alpha1.ChargeTypeOneTime, ServicePeriod: &billingv1alpha1.ServicePeriod{Start: "2027-01-10", End: "2027-01-10"}},
-	}}
+	account.Status.Services = []billingv1alpha1.BillingAccountService{
+		{Key: "rack-v1", ChargeType: billingv1alpha1.ChargeTypeOneTime, Currency: "USD",
+			ServicePeriod: &billingv1alpha1.ServicePeriod{Start: "2027-01-10", End: "2027-01-10"}},
+	}
 	if err := h.k8s.Status().Update(context.Background(), &account); err != nil {
 		t.Fatal(err)
 	}

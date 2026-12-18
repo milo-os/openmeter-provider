@@ -1,5 +1,6 @@
 #!/bin/bash
-# OpenMeter sends a contract's first invoice itself, so Issue is unsupported.
+# OpenMeter invoices one-time and recurring charges itself, so Issue is
+# unsupported.
 . ./lib.sh
 
 request e2e-ir-issue Issue >/dev/null

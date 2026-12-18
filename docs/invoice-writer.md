@@ -66,11 +66,8 @@ once it has a usable default card or payment terms.
 
 - A card counts once billing reports the account `PaymentReady`.
 - Payment terms count as soon as billing publishes the active
-  arrangement on `status.paymentArrangement`, card or no card.
-- Terms that haven't started yet count for a contract, which usually
-  starts with its terms, so the contract isn't started late waiting for
-  billing to see them start. Without a contract the account waits for
-  its terms to start.
+  arrangement on `status.paymentArrangement`, card or no card. Terms that
+  haven't started yet don't count: the account waits for them to start.
 
 Until then the account's entitlement reports
 `OpenMeterSubscriptionSynced=False` with reason `CustomerBillingNotReady`
@@ -101,7 +98,7 @@ and nothing is owed.
 
 ## Lines
 
-Each of the account's contract and usage lines becomes one Stripe line per
+Each of the account's fee and usage lines becomes one Stripe line per
 detailed line OpenMeter worked out for it. That is one for a fee, and one
 per billed tier of usage.
 
@@ -112,7 +109,7 @@ per billed tier of usage.
 | `servicePricingRef` | The ServicePricing the rate card's description names (`ServicePricing <name> …`, written by the Offer mapping) |
 | `quantity`, `unitAmount` | OpenMeter's, when they multiply out to its amount to the cent. Otherwise 1 × the amount, as for a prorated fee. |
 | `amount` | OpenMeter's amount before discounts |
-| `period` | OpenMeter's period, its end made inclusive. A one-time contract fee with a supply date (`status.contract`'s `servicePeriod`) has that instead, from the start of its first day to the end of its last. |
+| `period` | OpenMeter's period, its end made inclusive. A one-time fee whose service has a supply date (`status.services[].servicePeriod`, matched by the service's key) has that instead, from the start of its first day to the end of its last. |
 | `tax.code` | The detailed line's Stripe tax code, else its line's |
 | `discountPercent` | The rate card's percentage discount. OpenMeter records it on each detailed line as an amount discount with reason `ratecard_percentage`. A maximum-spend discount, or two different percentages on one line, holds the invoice. |
 
@@ -120,11 +117,11 @@ Lines staff add go on the invoices billing builds, not on OpenMeter's. A
 line left over from a `Charge` (`datum_charge`), which billing has removed,
 can't be built and holds its invoice.
 
-A contract the account moved onto after it started has a catch-up line per
-recurring fee (`datum_contract_catch_up`): the days from the contract's start
-to its subscription's, sized so the two charge the fee's first period from
-the contract's start. The provider starts such a subscription a little late,
-so the catch-up is due, and invoiced, with the fee's first period:
+An invoice can carry a contract fee's catch-up line
+(`datum_contract_catch_up`): the days from the contract's start to its
+subscription's, sized so the two charge the fee's first period from the
+contract's start. The provider no longer adds them, but writes the ones on
+existing invoices:
 
 - When the fee's first-period line is on the invoice and runs on from the
   catch-up, and neither is discounted, the catch-up is folded into it: one
@@ -199,8 +196,8 @@ account's next OpenMeter billing day. Before it is OpenMeter's, and from it
 is billing's.
 
 - From the moment the account switches, its subscription stops changing,
-  except to cancel it at the switch date, as for a contract's stop. Offer
-  changes, migrations and contract stops no longer reach OpenMeter.
+  except to cancel it at the switch date. Offer changes and migrations no
+  longer reach OpenMeter.
 - OpenMeter's last invoice, on the switch date, bills the month in arrears
   and nothing in advance, and is written by the invoice writer as usual.
   Nothing OpenMeter billed in advance is credited.
@@ -257,6 +254,6 @@ is billing's.
   again when an invoice changes later, because its "synced" marker isn't
   cleared. The provider rewrites the Stripe draft while it can. Once the
   invoice is marked to finalize, a change holds it instead.
-- **Fees folded into one price.** A contract's quantity is part of its fee's
-  flat price in OpenMeter. That fee reads as 1 × the total, with the
+- **Fees folded into one price.** A fee's quantity is part of its flat
+  price in OpenMeter. That fee reads as 1 × the total, with the
   quantity only in its name (for example "Dedicated server × 3").
