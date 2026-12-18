@@ -3,7 +3,6 @@
 package openmeter
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -21,8 +20,9 @@ import (
 	"github.com/openmeterio/openmeter/pkg/timeutil"
 )
 
-// UsageRateCard is one usage-based rate card of a plan version, with what it
-// takes to price its usage.
+// UsageRateCard is one usage-based rate card of an Offer's plan (see the
+// controller package's OfferUsagePrices), with what it takes to price its
+// usage.
 type UsageRateCard struct {
 	// Key is the rate card key.
 	Key string
@@ -38,51 +38,6 @@ type UsageRateCard struct {
 	UnitConfig *productcatalog.UnitConfig
 	// Discounts is the rate card's discount, when set.
 	Discounts *productcatalog.Discounts
-}
-
-// PlanUsageRateCards returns the usage-based rate cards of the plan version
-// with the given id. Flat fees are left out.
-func (c *client) PlanUsageRateCards(ctx context.Context, planID string) ([]UsageRateCard, error) {
-	plan, err := c.GetPlan(ctx, planID)
-	if err != nil {
-		return nil, fmt.Errorf("get plan %s: %w", planID, err)
-	}
-	if len(PlanFeatureIDs(plan)) == 0 {
-		return nil, nil
-	}
-	// Older plan versions may reference features archived since, which
-	// cannot be read by id.
-	features, err := c.listFeatures(ctx, nil, true)
-	if err != nil {
-		return nil, fmt.Errorf("list features: %w", err)
-	}
-	byID := make(map[string]om.Feature, len(features))
-	for _, f := range features {
-		byID[f.Id] = f
-	}
-
-	var out []UsageRateCard
-	for _, phase := range plan.Phases {
-		for _, rc := range phase.RateCards {
-			if rc.Feature == nil {
-				continue
-			}
-			feature, ok := byID[rc.Feature.Id]
-			if !ok || feature.MeterSlug == nil {
-				return nil, fmt.Errorf("rate card %s: feature %s not found or has no meter", rc.Key, rc.Feature.Id)
-			}
-			var filters map[string]om.FilterString
-			if feature.AdvancedMeterGroupByFilters != nil {
-				filters = *feature.AdvancedMeterGroupByFilters
-			}
-			card, err := NewUsageRateCard(rc, *feature.MeterSlug, filters)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, card)
-		}
-	}
-	return out, nil
 }
 
 // NewUsageRateCard converts a usage rate card, as this provider writes it

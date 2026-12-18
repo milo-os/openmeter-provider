@@ -54,6 +54,8 @@ func newCustomerResolver(openMeter openmeter.Client) *customerResolver {
 
 // accountCustomer is a billing account's OpenMeter customer.
 type accountCustomer struct {
+	// account is the billing account.
+	account types.NamespacedName
 	// key is the customer key, the billing account's UID.
 	key openmeter.CustomerKey
 	id  openmeter.CustomerID
@@ -69,7 +71,11 @@ func (r *customerResolver) customers(ctx context.Context, accounts []billingv1al
 	for i := range accounts {
 		g.Go(func() error {
 			id, err := r.customerID(gctx, accounts[i].UID)
-			found[i] = accountCustomer{key: openmeter.CustomerKey(accounts[i].UID), id: id}
+			found[i] = accountCustomer{
+				account: types.NamespacedName{Namespace: accounts[i].Namespace, Name: accounts[i].Name},
+				key:     openmeter.CustomerKey(accounts[i].UID),
+				id:      id,
+			}
 			return err
 		})
 	}

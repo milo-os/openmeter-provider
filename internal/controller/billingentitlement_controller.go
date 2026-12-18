@@ -17,9 +17,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	om "github.com/openmeterio/openmeter/api/client/go"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -38,127 +38,110 @@ import (
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
 
+// Billing builds and sends every invoice. OpenMeter only meters usage, and
+// the provider no longer subscribes accounts to plans. What's left here is
+// the condition billing reads before it invoices an account, and canceling
+// any subscription made before billing took invoicing over that still runs.
+//
+// The condition says whether OpenMeter can still invoice the account:
+//
+//   - NeverSubscribed: OpenMeter has never had a subscription for it, so
+//     billing invoices it from the start. Every new account is one.
+//   - InvoicedByBilling: billing has switched it (its switch date is set)
+//     and no OpenMeter subscription ran past the switch date.
+//   - InvoiceRunSwitchMissed (False): a subscription ran past the switch
+//     date, so OpenMeter invoiced months billing bills too. Billing holds
+//     the account's invoices until staff credit them and annotate the
+//     entitlement (InvoiceRunOverlapCreditedAnnotation).
+//   - NotSwitched (False): OpenMeter invoiced the account, and billing hasn't
+//     switched it. Billing switches only an account this reported in step
+//     with its Offer, which it no longer does, so staff set the switch date
+//     by hand: the day billing invoices it from.
 const (
-	// SubscriptionFinalizer blocks deletion of a BillingEntitlement until
-	// the customer's OpenMeter subscription is canceled (or handed over to
-	// the account's next entitlement).
-	SubscriptionFinalizer            = "openmeter.miloapis.com/subscription"
 	billingEntitlementControllerName = "billingentitlement"
 
-	// ConditionTypeOpenMeterSubscriptionSynced reports whether the billing
-	// account's OpenMeter customer is subscribed to the entitled Offer's
-	// plan. Owned by this provider; billing owns Ready and OfferAssigned.
+	// ConditionTypeOpenMeterSubscriptionSynced is this provider's condition
+	// on a BillingEntitlement. Billing owns Ready, OfferAssigned and
+	// InvoiceRun.
 	ConditionTypeOpenMeterSubscriptionSynced = "OpenMeterSubscriptionSynced"
 
-	conditionReasonBillingAccountNotFound  = "BillingAccountNotFound"
-	conditionReasonBillingAccountDeleting  = "BillingAccountDeleting"
-	conditionReasonOfferNotFound           = "OfferNotFound"
-	conditionReasonOfferNotAssignable      = "OfferNotAssignable"
-	conditionReasonCustomerNotSynced       = "CustomerNotSynced"
-	conditionReasonCustomerBillingNotReady = "CustomerBillingNotReady"
-	conditionReasonPlanNotPublished        = "PlanNotPublished"
-	conditionReasonMigrationScheduled      = "MigrationScheduled"
-)
+	// SubscriptionFinalizer is the finalizer the provider put on every
+	// BillingEntitlement while it kept a subscription for each. It's taken
+	// off: the provider no longer has one to cancel when one is deleted.
+	SubscriptionFinalizer = "openmeter.miloapis.com/subscription"
 
-// Event reasons for fees that run for a set number of periods.
-const (
-	// EventReasonFeeEndScheduled: a fee's removal at the end of its last
-	// period was sent to OpenMeter.
-	EventReasonFeeEndScheduled = "FeeEndScheduled"
-	// EventReasonFeeEndedLate: a fee was found still charging after its
-	// last period and removed then; the periods after need crediting.
-	EventReasonFeeEndedLate = "FeeEndedLate"
-)
+	// InvoiceRunSwitchDateAnnotation is billing's record of the account's
+	// switch date on its BillingEntitlement, as YYYY-MM-DD: the day billing
+	// invoices it from.
+	InvoiceRunSwitchDateAnnotation = "billing.miloapis.com/invoice-run-switch-date"
 
-// SubscriptionChangedAnnotation records on a BillingEntitlement when this
-// provider last created or changed its OpenMeter subscription (RFC 3339),
-// or when the subscription starts, if that's later.
-// OpenMeter invoices one-time fees and other charges billed in advance as
-// soon as a subscription starts, so the BillingAccountReconciler checks for
-// new invoices more often for a while afterwards (see
-// subscriptionChangeRecheckWindow).
-const SubscriptionChangedAnnotation = "openmeter.miloapis.com/subscriptionChangedAt"
+	// InvoiceRunOverlapCreditedAnnotation is set on a BillingEntitlement by
+	// staff once they've credited what OpenMeter billed after a switch date
+	// its subscription ran past. Until then the account's invoices stay
+	// held (InvoiceRunSwitchMissed).
+	InvoiceRunOverlapCreditedAnnotation = "openmeter.miloapis.com/invoice-run-overlap-credited"
 
-// Metadata written on the subscriptions this controller creates, so they can
-// be traced back from OpenMeter.
-const (
-	subscriptionMetadataEntitlement    = "miloapis.com/billing-entitlement"
-	subscriptionMetadataBillingAccount = "miloapis.com/billing-account"
-	subscriptionMetadataOffer          = "miloapis.com/offer-name"
-)
+	conditionReasonBillingAccountNotFound = "BillingAccountNotFound"
+	conditionReasonOpenMeterError         = "OpenMeterError"
+	// conditionReasonNeverSubscribed: OpenMeter has never had a
+	// subscription for the account. Billing invoices it from the start.
+	conditionReasonNeverSubscribed = "NeverSubscribed"
+	// conditionReasonInvoicedByBilling: billing invoices the account from
+	// its switch date, and no subscription ran past it.
+	conditionReasonInvoicedByBilling = "InvoicedByBilling"
+	// conditionReasonSwitchMissed: a subscription ran past the switch date.
+	conditionReasonSwitchMissed = "InvoiceRunSwitchMissed"
+	// conditionReasonNotSwitched: OpenMeter invoiced the account, and billing
+	// hasn't switched it.
+	conditionReasonNotSwitched = "NotSwitched"
+	// conditionReasonSubscriptionRunning: a subscription is still running
+	// after it was canceled.
+	conditionReasonSubscriptionRunning = "SubscriptionRunning"
+	// conditionReasonInvalidSwitchDate: the switch date can't be read.
+	conditionReasonInvalidSwitchDate = "InvalidSwitchDate"
 
-const (
-	// customerBillingNotReadyRequeueAfter paces retries while OpenMeter's
-	// Stripe app refuses an account billing says can pay: the Stripe app
-	// data it's waiting for doesn't change the account object.
-	customerBillingNotReadyRequeueAfter = 30 * time.Second
-	// subscriptionResyncAfter re-checks a converged subscription, which can
-	// be changed in OpenMeter directly.
+	// EventReasonSubscriptionCanceled: a subscription still running was
+	// canceled.
+	EventReasonSubscriptionCanceled = "SubscriptionCanceled"
+
+	// subscriptionResyncAfter checks the account again for a subscription
+	// made in OpenMeter directly.
 	subscriptionResyncAfter = 30 * time.Minute
 )
 
-// BillingEntitlementReconciler subscribes a billing account's OpenMeter
-// customer to the plan of the Offer its BillingEntitlement references.
-//
-// The OpenMeter customer (key: BillingAccount UID) is created by the
-// BillingAccountReconciler, the plan (key: Offer UID) by the
-// OfferReconciler; this controller only links them. All subscription state
-// lives in OpenMeter and is re-read every reconcile: billing allows one
-// non-deleting entitlement per account, and OpenMeter one live subscription
-// per customer, so "the customer's subscription" is unambiguous.
-//
-//   - An account that has never had a subscription, where billing invoices new accounts
-//     (BillingInvoicesNewAccounts): it's left without one.
-//   - offerRef switched: the subscription changes plan immediately.
-//   - Offer re-published as a new plan version: the subscription migrates
-//     immediately (see openmeter.nextSubscriptionStep for why not at the
-//     next billing cycle).
-//   - Entitlement deleted: the subscription is canceled immediately, unless
-//     another entitlement for the same account exists to take it over.
-//   - BillingAccount deleting: the subscription is canceled, because
-//     OpenMeter refuses to delete a customer with live subscriptions and the
-//     account's own finalizer would otherwise never complete.
+// BillingEntitlementReconciler reports on a BillingEntitlement whether
+// OpenMeter can still invoice its account, and cancels any subscription the
+// account's OpenMeter customer still has.
 type BillingEntitlementReconciler struct {
 	client.Client
 	OpenMeterClient openmeter.Client
 	Recorder        record.EventRecorder
-	Log             logr.Logger
-	// BillingInvoicesNewAccounts leaves an account that has never had a
-	// subscription without one: billing invoices it from the start (see
-	// invoice_run_switch.go).
-	BillingInvoicesNewAccounts bool
-	// Now returns the current time; time.Now when unset.
-	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingentitlements,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingentitlements/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingentitlements/finalizers,verbs=update
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingaccounts,verbs=get;list;watch
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=offers,verbs=get;list;watch
 
-// Reconcile syncs a single BillingEntitlement.
+// Reconcile reports on a single BillingEntitlement.
 func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("billingEntitlement", req.Name, "namespace", req.Namespace)
 
 	var be billingv1alpha1.BillingEntitlement
 	if err := r.Get(ctx, req.NamespacedName, &be); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	logger = logger.WithValues("billingAccount", be.Spec.BillingAccountRef.Name, "offer", be.Spec.OfferRef.Name)
+	logger = logger.WithValues("billingAccount", be.Spec.BillingAccountRef.Name)
 
+	if controllerutil.ContainsFinalizer(&be, SubscriptionFinalizer) {
+		base := be.DeepCopy()
+		controllerutil.RemoveFinalizer(&be, SubscriptionFinalizer)
+		if err := r.Patch(ctx, &be, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		return ctrl.Result{}, nil
+	}
 	if !be.DeletionTimestamp.IsZero() {
-		return r.reconcileDelete(ctx, logger, &be)
-	}
-
-	if !controllerutil.ContainsFinalizer(&be, SubscriptionFinalizer) {
-		controllerutil.AddFinalizer(&be, SubscriptionFinalizer)
-		if err := r.Update(ctx, &be); err != nil {
-			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
-		}
 		return ctrl.Result{}, nil
 	}
 
@@ -167,333 +150,98 @@ func (r *BillingEntitlementReconciler) Reconcile(ctx context.Context, req reconc
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get billing account: %w", err)
 		}
-		// The BillingAccount watch requeues as soon as it appears. A deleted
-		// account has no customer left (OpenMeter refuses to delete one with
-		// live subscriptions), so there is nothing to cancel.
-		return r.syncWaiting(ctx, &be, conditionReasonBillingAccountNotFound,
-			fmt.Errorf("BillingAccount %q not found", be.Spec.BillingAccountRef.Name), 0)
+		// The BillingAccount watch requeues as soon as it appears.
+		return ctrl.Result{}, r.setSyncedFalse(ctx, &be, conditionReasonBillingAccountNotFound,
+			fmt.Errorf("BillingAccount %q not found", be.Spec.BillingAccountRef.Name))
 	}
-	customerKey := openmeter.CustomerKey(account.UID)
-	logger = logger.WithValues("customerKey", customerKey)
-
 	if !account.DeletionTimestamp.IsZero() {
-		return r.cancelForDeletingAccount(ctx, &be, customerKey)
-	}
-
-	// An account billing invoices: canceled at its switch date, then left
-	// without a subscription (see invoice_run_switch.go).
-	if res, done, err := r.reconcileSwitched(ctx, logger, &be, customerKey); done {
-		return res, err
-	}
-	// An account billing invoices from the start: it never has one.
-	if done, err := r.reconcileNeverSubscribed(ctx, &be, customerKey); done {
-		return ctrl.Result{}, err
-	}
-
-	offerName := be.Spec.OfferRef.Name
-	var offer billingv1alpha1.Offer
-	if err := r.Get(ctx, types.NamespacedName{Name: offerName}, &offer); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("get offer: %w", err)
-		}
-		// The existing subscription (if any) is left running: the Offer may
-		// be recreated, and canceling on a missing reference would stop
-		// billing on what may be a transient cache miss.
-		return r.syncWaiting(ctx, &be, conditionReasonOfferNotFound,
-			fmt.Errorf("offer %q not found", offerName), 0)
-	}
-	if offer.Spec.LaunchStage != billingv1alpha1.OfferLaunchStageGA || len(offer.Spec.ServicePricings) == 0 {
-		// Billing's webhook only admits assignable Offers, and an assignable
-		// Offer never stops being one; this guards against a bypassed webhook.
-		return r.syncWaiting(ctx, &be, conditionReasonOfferNotAssignable,
-			fmt.Errorf("offer %q is not GA with a servicePricings snapshot", offer.Name), 0)
-	}
-
-	planKey := planKeyForOffer(&offer)
-	logger = logger.WithValues("planKey", planKey)
-
-	now := r.now()
-	anchor := subscriptionBillingAnchor(&account)
-	desired := openmeter.DesiredSubscription{
-		CustomerKey: customerKey,
-		PlanKey:     planKey,
-		Metadata: map[string]string{
-			subscriptionMetadataEntitlement:    be.Namespace + "/" + be.Name,
-			subscriptionMetadataBillingAccount: account.Name,
-			subscriptionMetadataOffer:          offer.Name,
-		},
-		BillingAnchor:   &anchor,
-		Now:             now,
-		PaymentNotReady: !accountCanPay(&account),
-	}
-	state, err := r.OpenMeterClient.EnsureSubscription(ctx, desired)
-	if err != nil {
-		switch {
-		case errors.Is(err, openmeter.ErrCustomerNotFound):
-			logger.Info("waiting for the OpenMeter customer")
-			return r.syncWaiting(ctx, &be, conditionReasonCustomerNotSynced,
-				fmt.Errorf("OpenMeter customer for BillingAccount %q does not exist yet", account.Name), transientRequeueAfter)
-		case errors.Is(err, openmeter.ErrPlanNotPublished):
-			logger.Info("waiting for the Offer's OpenMeter plan")
-			return r.syncWaiting(ctx, &be, conditionReasonPlanNotPublished, planNotPublishedError(&offer), transientRequeueAfter)
-		case errors.Is(err, openmeter.ErrCustomerBillingNotReady) && desired.PaymentNotReady:
-			// Billing updates the account when it can pay, which requeues
-			// this through the BillingAccount watch.
-			logger.Info("billing account can't pay yet")
-			return r.syncWaiting(ctx, &be, conditionReasonCustomerBillingNotReady, paymentNotReadyError(&account), 0)
-		case errors.Is(err, openmeter.ErrCustomerBillingNotReady):
-			logger.Info("customer cannot be invoiced yet", "err", err.Error())
-			return r.syncWaiting(ctx, &be, conditionReasonCustomerBillingNotReady,
-				fmt.Errorf("OpenMeter cannot invoice BillingAccount %q yet (does it have a default payment method?): %w", account.Name, err),
-				customerBillingNotReadyRequeueAfter)
-		}
-		return r.openMeterFailed(ctx, &be, fmt.Errorf("ensure subscription: %w", err))
-	}
-
-	if state.Changed {
-		// Best effort: the next pass sees no change to record, so a failure
-		// here only means the account's invoices arrive at its next periodic
-		// sync instead.
-		if err := r.recordSubscriptionChange(ctx, &be, latestTime(now, state.Current.ActiveFrom)); err != nil {
-			logger.Error(err, "could not record the subscription change")
-		}
-	}
-
-	// Subscriptions can be changed in OpenMeter directly; the resync
-	// restores the entitled one without waiting for a Kubernetes event.
-	requeueAfter := subscriptionResyncAfter
-	reason, msg := conditionReasonSynced, subscriptionMessage(state)
-	switch {
-	case state.BridgedUntil != nil:
-		msg += fmt.Sprintf("; its tiered prices continue from the usage earlier in this billing period, "+
-			"and it moves onto the Offer's own plan when the period ends, %s",
-			state.BridgedUntil.UTC().Format(time.RFC3339))
-		requeueAfter = min(requeueAfter, untilJustAfter(*state.BridgedUntil, now))
-	case state.Pending != nil:
-		reason = conditionReasonMigrationScheduled
-	}
-	// A subscription that starts later is looked at again once it has, so
-	// the condition says it's active.
-	if state.Current.ActiveFrom.After(now) {
-		requeueAfter = min(requeueAfter, untilJustAfter(state.Current.ActiveFrom, now))
-	}
-	// Fees that run for a set number of periods are removed once their last
-	// period ends, counted from the subscription's start, by the terms of the
-	// Offer the subscription is on.
-	subscribed, err := r.subscribedOffer(ctx, &offer, state.Current)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	// A subscription that hasn't started yet has its fees ended once it has,
-	// on the pass just after its start.
-	if ends, names := feeEnds(subscribed, state.Current.ActiveFrom); len(ends) > 0 && !state.Current.ActiveFrom.After(now) {
-		ended, err := r.OpenMeterClient.EndFees(ctx, state.Current.Id, ends, now)
-		if err != nil {
-			return r.openMeterFailed(ctx, &be, fmt.Errorf("end fees after their periods: %w", err))
-		}
-		for _, fee := range ended.Scheduled {
-			r.event(&be, "Normal", EventReasonFeeEndScheduled, fmt.Sprintf(
-				"%s's last period ends %s; it's removed from the subscription then",
-				names[fee.ItemKey], fee.EndsAt.UTC().Format(time.RFC3339)))
-		}
-		for _, fee := range ended.RemovedLate {
-			r.event(&be, "Warning", EventReasonFeeEndedLate, fmt.Sprintf(
-				"%s should have stopped at %s and was still charging; it's been removed now, "+
-					"and any period charged after %s needs crediting",
-				names[fee.ItemKey], fee.EndsAt.UTC().Format(time.RFC3339), fee.EndsAt.UTC().Format(time.RFC3339)))
-		}
-		if ended.NextCheck != nil {
-			requeueAfter = min(requeueAfter, ended.NextCheck.Sub(now)+changeAtPeriodEndDelay)
-		}
-	}
-
-	changed, err := r.setSyncedCondition(ctx, &be, metav1.ConditionTrue, reason, msg)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if changed {
-		logger.Info("reconciled billing entitlement subscription", "subscriptionID", state.Current.Id)
-		r.event(&be, "Normal", EventReasonSynced, msg)
-	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
-}
-
-// subscribedOffer is the Offer whose plan the subscription is on. That's
-// offer, unless the subscription isn't on its plan yet: then it's the Offer
-// the subscription was made for, which its metadata names. If that Offer is
-// gone, or the name no longer matches the subscription's plan, it's offer,
-// whose terms end the fees both Offers share.
-func (r *BillingEntitlementReconciler) subscribedOffer(ctx context.Context, offer *billingv1alpha1.Offer, current om.Subscription) (*billingv1alpha1.Offer, error) {
-	if current.Plan == nil || current.Plan.Key == planKeyForOffer(offer) || current.Metadata == nil {
-		return offer, nil
-	}
-	if bridged, ok := openmeter.BridgedPlanKey(current.Plan.Key); ok && bridged == planKeyForOffer(offer) {
-		// A bridge plan is a copy of the Offer's plan.
-		return offer, nil
-	}
-	name := (*current.Metadata)[subscriptionMetadataOffer]
-	if name == "" {
-		return offer, nil
-	}
-	var previous billingv1alpha1.Offer
-	if err := r.Get(ctx, types.NamespacedName{Name: name}, &previous); err != nil {
-		if apierrors.IsNotFound(err) {
-			return offer, nil
-		}
-		return nil, fmt.Errorf("get the subscribed offer %q: %w", name, err)
-	}
-	if planKeyForOffer(&previous) != current.Plan.Key {
-		return offer, nil
-	}
-	return &previous, nil
-}
-
-// untilJustAfter is how long from now until just after a billing period
-// boundary at t (changeAtPeriodEndDelay after it), and never less than
-// that delay, so a boundary already passed is retried rather than dropped.
-func untilJustAfter(t, now time.Time) time.Duration {
-	return max(t.Sub(now)+changeAtPeriodEndDelay, changeAtPeriodEndDelay)
-}
-
-// changeAtPeriodEndDelay is how long after a billing period ends the
-// entitlement is reconciled to make the change deferred to it, allowing for
-// the provider's clock running ahead of OpenMeter's. It must stay well
-// inside openmeter's periodChangeTolerance.
-const changeAtPeriodEndDelay = 5 * time.Second
-
-// latestTime is the later of a and b.
-func latestTime(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
-}
-
-// recordSubscriptionChange records on the entitlement that its subscription
-// was just created or changed (SubscriptionChangedAnnotation), so the
-// account's new invoices are picked up within seconds rather than at its
-// next periodic sync.
-func (r *BillingEntitlementReconciler) recordSubscriptionChange(ctx context.Context, be *billingv1alpha1.BillingEntitlement, at time.Time) error {
-	base := be.DeepCopy()
-	if be.Annotations == nil {
-		be.Annotations = map[string]string{}
-	}
-	be.Annotations[SubscriptionChangedAnnotation] = at.UTC().Format(time.RFC3339)
-	if err := r.Patch(ctx, be, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("record the subscription change: %w", err)
-	}
-	return nil
-}
-
-// subscriptionMessage describes a converged subscription for the condition.
-func subscriptionMessage(state openmeter.SubscriptionState) string {
-	cur := state.Current
-	planKey, version := "", 0
-	if cur.Plan != nil {
-		planKey, version = cur.Plan.Key, cur.Plan.Version
-	}
-	msg := fmt.Sprintf("OpenMeter subscription %s on plan %s version %d is %s", cur.Id, planKey, version, cur.Status)
-	if p := state.Pending; p != nil && p.Plan != nil {
-		msg += fmt.Sprintf("; migrating to version %d at %s (subscription %s)",
-			p.Plan.Version, p.ActiveFrom.UTC().Format(time.RFC3339), p.Id)
-	}
-	return msg
-}
-
-// planNotPublishedError explains why the Offer has no plan to subscribe to,
-// quoting the OfferReconciler's condition when it has failed.
-func planNotPublishedError(offer *billingv1alpha1.Offer) error {
-	if c := apimeta.FindStatusCondition(offer.Status.Conditions, ConditionTypeOpenMeterPlanSynced); c != nil && c.Status == metav1.ConditionFalse {
-		return fmt.Errorf("offer %q has no published OpenMeter plan: %s: %s", offer.Name, c.Reason, c.Message)
-	}
-	return fmt.Errorf("offer %q has no published OpenMeter plan yet", offer.Name)
-}
-
-// cancelForDeletingAccount cancels the customer's subscriptions so the
-// BillingAccount's finalizer can delete the OpenMeter customer.
-func (r *BillingEntitlementReconciler) cancelForDeletingAccount(
-	ctx context.Context,
-	be *billingv1alpha1.BillingEntitlement,
-	customerKey openmeter.CustomerKey,
-) (ctrl.Result, error) {
-	if err := r.OpenMeterClient.CancelSubscriptions(ctx, customerKey); err != nil {
-		return r.openMeterFailed(ctx, be, fmt.Errorf("cancel subscriptions of deleting BillingAccount: %w", err))
-	}
-	return r.syncWaiting(ctx, be, conditionReasonBillingAccountDeleting,
-		fmt.Errorf("BillingAccount %q is being deleted; OpenMeter subscriptions canceled", be.Spec.BillingAccountRef.Name), 0)
-}
-
-// reconcileDelete cancels the customer's subscription and releases the
-// finalizer. When another (non-deleting) entitlement exists for the same
-// account, the subscription is left for it to change to its own Offer:
-// canceling first would end the period and split the invoice for nothing.
-func (r *BillingEntitlementReconciler) reconcileDelete(
-	ctx context.Context,
-	logger logr.Logger,
-	be *billingv1alpha1.BillingEntitlement,
-) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(be, SubscriptionFinalizer) {
+		// Its customer is being deleted, and any subscription with it.
 		return ctrl.Result{}, nil
 	}
+	customerKey := openmeter.CustomerKey(account.UID)
 
-	successor, err := r.successorEntitlement(ctx, be)
+	subs, err := r.listSubscriptions(ctx, customerKey)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.openMeterFailed(ctx, &be, fmt.Errorf("list subscriptions: %w", err))
 	}
-
-	var account billingv1alpha1.BillingAccount
-	err = r.Get(ctx, types.NamespacedName{Namespace: be.Namespace, Name: be.Spec.BillingAccountRef.Name}, &account)
-	switch {
-	case apierrors.IsNotFound(err):
-		// No account means its customer was deleted, which OpenMeter only
-		// allows once no subscription is live.
-		logger.Info("BillingAccount gone; nothing to cancel")
-	case err != nil:
-		return ctrl.Result{}, fmt.Errorf("get billing account: %w", err)
-	case successor != "":
-		logger.Info("leaving subscription to the account's next entitlement", "successor", successor)
-		r.event(be, "Normal", EventReasonDeleted,
-			fmt.Sprintf("OpenMeter subscription left to BillingEntitlement %s", successor))
-	default:
-		customerKey := openmeter.CustomerKey(account.UID)
+	if live := liveSubscriptionIDs(subs); len(live) > 0 {
 		if err := r.OpenMeterClient.CancelSubscriptions(ctx, customerKey); err != nil {
-			// Releasing the finalizer would keep billing the customer for an
-			// Offer it is no longer entitled to.
-			r.event(be, "Warning", EventReasonDeleteFailed, fmt.Sprintf("cancel OpenMeter subscription: %v", err))
-			return ctrl.Result{}, fmt.Errorf("cancel subscriptions; keeping finalizer: %w", err)
+			return r.openMeterFailed(ctx, &be, fmt.Errorf("cancel subscriptions: %w", err))
 		}
-		logger.Info("OpenMeter subscription canceled")
-		r.event(be, "Normal", EventReasonDeleted, fmt.Sprintf("OpenMeter subscription of customer %s canceled", customerKey))
+		logger.Info("canceled subscriptions still running", "subscriptions", live)
+		r.event(&be, "Warning", EventReasonSubscriptionCanceled, fmt.Sprintf(
+			"canceled OpenMeter subscriptions still running: %s; billing invoices the account, OpenMeter only meters it", strings.Join(live, ", ")))
+		if subs, err = r.listSubscriptions(ctx, customerKey); err != nil {
+			return r.openMeterFailed(ctx, &be, fmt.Errorf("list subscriptions: %w", err))
+		}
+		if live := liveSubscriptionIDs(subs); len(live) > 0 {
+			return ctrl.Result{RequeueAfter: transientRequeueAfter}, r.setSyncedFalse(ctx, &be, conditionReasonSubscriptionRunning,
+				fmt.Errorf("OpenMeter subscriptions still run after being canceled: %s", strings.Join(live, ", ")))
+		}
 	}
 
-	controllerutil.RemoveFinalizer(be, SubscriptionFinalizer)
-	if err := r.Update(ctx, be); err != nil {
-		if apierrors.IsNotFound(err) {
-			// Ours was the last finalizer; the object is gone.
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
+	status, reason, msg, err := subscriptionReport(&be, subs)
+	if err != nil {
+		return ctrl.Result{}, r.setSyncedFalse(ctx, &be, conditionReasonInvalidSwitchDate, err)
 	}
-	return ctrl.Result{}, nil
+	if status == metav1.ConditionFalse {
+		err = r.setSyncedFalse(ctx, &be, reason, errors.New(msg))
+	} else {
+		_, err = r.setSyncedCondition(ctx, &be, status, reason, msg)
+	}
+	return ctrl.Result{RequeueAfter: subscriptionResyncAfter}, err
 }
 
-// successorEntitlement returns the name of another non-deleting
-// BillingEntitlement for the same account, or "" when there is none.
-func (r *BillingEntitlementReconciler) successorEntitlement(ctx context.Context, be *billingv1alpha1.BillingEntitlement) (string, error) {
-	var list billingv1alpha1.BillingEntitlementList
-	if err := r.List(ctx, &list,
-		client.InNamespace(be.Namespace),
-		client.MatchingFields{EntitlementBillingAccountRefField: be.Spec.BillingAccountRef.Name},
-	); err != nil {
-		return "", fmt.Errorf("list billing entitlements for account: %w", err)
+// listSubscriptions is every subscription of the customer, none if it
+// doesn't exist yet.
+func (r *BillingEntitlementReconciler) listSubscriptions(ctx context.Context, customerKey openmeter.CustomerKey) ([]om.Subscription, error) {
+	subs, err := r.OpenMeterClient.ListSubscriptions(ctx, customerKey)
+	if errors.Is(err, openmeter.ErrCustomerNotFound) {
+		return nil, nil
 	}
-	for i := range list.Items {
-		other := &list.Items[i]
-		if other.UID != be.UID && other.DeletionTimestamp.IsZero() {
-			return other.Name, nil
+	return subs, err
+}
+
+// subscriptionReport is the condition for an account none of whose
+// subscriptions still runs. err is set when its switch date can't be read.
+func subscriptionReport(be *billingv1alpha1.BillingEntitlement, subs []om.Subscription) (
+	status metav1.ConditionStatus, reason, msg string, err error) {
+	v, switched := be.Annotations[InvoiceRunSwitchDateAnnotation]
+	if !switched {
+		if len(subs) == 0 {
+			return metav1.ConditionTrue, conditionReasonNeverSubscribed,
+				"billing invoices the account from the start; OpenMeter only meters its usage", nil
+		}
+		return metav1.ConditionFalse, conditionReasonNotSwitched, fmt.Sprintf(
+			"OpenMeter invoiced the account until its subscription ended, and billing hasn't switched it. "+
+				"Set %s to the day billing invoices it from", InvoiceRunSwitchDateAnnotation), nil
+	}
+	date, err := time.Parse(time.DateOnly, v)
+	if err != nil {
+		return "", "", "", fmt.Errorf("switch date %q isn't YYYY-MM-DD: %w", v, err)
+	}
+	day := date.Format(time.DateOnly)
+	overlap := ranPastSwitch(subs, date)
+	if _, credited := be.Annotations[InvoiceRunOverlapCreditedAnnotation]; overlap == nil || credited {
+		return metav1.ConditionTrue, conditionReasonInvoicedByBilling,
+			fmt.Sprintf("billing invoices the account from %s; OpenMeter only meters its usage", day), nil
+	}
+	return metav1.ConditionFalse, conditionReasonSwitchMissed, fmt.Sprintf(
+		"OpenMeter's subscription %s ran past the switch date %s, so OpenMeter invoiced the account after it alongside billing, which holds its invoices. "+
+			"Credit what OpenMeter billed after the switch date, then annotate this entitlement %s",
+		overlap.Id, day, InvoiceRunOverlapCreditedAnnotation), nil
+}
+
+// ranPastSwitch is a subscription of the customer's that ran past the
+// switch date. OpenMeter keeps ended subscriptions, so this stays true once
+// it has been.
+func ranPastSwitch(subs []om.Subscription, date time.Time) *om.Subscription {
+	for i := range subs {
+		if subs[i].ActiveTo == nil || subs[i].ActiveTo.After(date) {
+			return &subs[i]
 		}
 	}
-	return "", nil
+	return nil
 }
 
 // openMeterFailed records an OpenMeter failure, tagged with its
@@ -509,23 +257,6 @@ func (r *BillingEntitlementReconciler) openMeterFailed(
 		return ctrl.Result{}, errors.Join(cause, condErr)
 	}
 	return ctrl.Result{}, cause
-}
-
-// syncWaiting records that the entitlement is waiting on something expected
-// (its BillingAccount, Offer, OpenMeter customer or plan) and checks again
-// after requeueAfter (not at all when it is zero: a watch brings the
-// entitlement back). Waiting is not a failure, so no error is returned.
-func (r *BillingEntitlementReconciler) syncWaiting(
-	ctx context.Context,
-	be *billingv1alpha1.BillingEntitlement,
-	reason string,
-	cause error,
-	requeueAfter time.Duration,
-) (ctrl.Result, error) {
-	if err := r.setSyncedFalse(ctx, be, reason, cause); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // setSyncedFalse sets the condition to False. The Warning event is only
@@ -578,44 +309,12 @@ func (r *BillingEntitlementReconciler) event(be *billingv1alpha1.BillingEntitlem
 	}
 }
 
-// entitlementsForOffer enqueues the entitlements referencing an Offer, so a
-// newly published plan (or plan version) reaches its subscribers.
-func (r *BillingEntitlementReconciler) entitlementsForOffer(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.listRequests(ctx, client.MatchingFields{EntitlementOfferRefField: obj.GetName()})
-}
-
 // entitlementsForAccount enqueues the entitlements of a BillingAccount: its
-// customer appearing, becoming billable, or being deleted all change what
-// the entitlement can do.
+// appearing or being deleted changes what's reported.
 func (r *BillingEntitlementReconciler) entitlementsForAccount(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.listRequests(ctx,
-		client.InNamespace(obj.GetNamespace()),
-		client.MatchingFields{EntitlementBillingAccountRefField: obj.GetName()})
-}
-
-// siblingEntitlements enqueues the other entitlements of the same account.
-// When an entitlement is deleted while its successor already exists, the
-// successor may have observed the old subscription as converged before the
-// deletion canceled it; requeueing it restores the subscription.
-func (r *BillingEntitlementReconciler) siblingEntitlements(ctx context.Context, obj client.Object) []reconcile.Request {
-	be, ok := obj.(*billingv1alpha1.BillingEntitlement)
-	if !ok {
-		return nil
-	}
-	var reqs []reconcile.Request
-	for _, req := range r.listRequests(ctx,
-		client.InNamespace(be.Namespace),
-		client.MatchingFields{EntitlementBillingAccountRefField: be.Spec.BillingAccountRef.Name}) {
-		if req.Name != be.Name {
-			reqs = append(reqs, req)
-		}
-	}
-	return reqs
-}
-
-func (r *BillingEntitlementReconciler) listRequests(ctx context.Context, opts ...client.ListOption) []reconcile.Request {
 	var list billingv1alpha1.BillingEntitlementList
-	if err := r.List(ctx, &list, opts...); err != nil {
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{EntitlementBillingAccountRefField: obj.GetName()}); err != nil {
 		log.FromContext(ctx).Error(err, "list BillingEntitlements for watch")
 		return nil
 	}
@@ -630,7 +329,7 @@ func (r *BillingEntitlementReconciler) listRequests(ctx context.Context, opts ..
 }
 
 // SetupWithManager registers the BillingEntitlement reconciler. Its field
-// indexes are installed by AddIndexers.
+// index is installed by AddIndexers.
 func (r *BillingEntitlementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Client == nil {
 		r.Client = mgr.GetClient()
@@ -638,65 +337,9 @@ func (r *BillingEntitlementReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("openmeter-provider") //nolint:staticcheck // SA1019: GetEventRecorder (events/v1) is a larger migration.
 	}
-	if r.Log.GetSink() == nil {
-		r.Log = mgr.GetLogger().WithName("billingentitlement-controller")
-	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(billingEntitlementControllerName).
 		For(&billingv1alpha1.BillingEntitlement{}).
-		Watches(&billingv1alpha1.BillingEntitlement{}, handler.EnqueueRequestsFromMapFunc(r.siblingEntitlements)).
-		Watches(&billingv1alpha1.Offer{}, handler.EnqueueRequestsFromMapFunc(r.entitlementsForOffer)).
 		Watches(&billingv1alpha1.BillingAccount{}, handler.EnqueueRequestsFromMapFunc(r.entitlementsForAccount)).
 		Complete(r)
-}
-
-// accountCanPay reports whether the account can be subscribed: billing
-// reports it PaymentReady (a usable default payment method, or payment
-// terms), or it has payment terms. Terms count as soon as billing
-// publishes them on status.paymentArrangement.
-func accountCanPay(account *billingv1alpha1.BillingAccount) bool {
-	if hasInvoiceArrangement(account) {
-		return true
-	}
-	return apimeta.IsStatusConditionTrue(account.Status.Conditions, billingv1alpha1.BillingAccountConditionPaymentReady)
-}
-
-// paymentNotReadyError says why an account that can't pay isn't
-// subscribed, with billing's reason from its PaymentReady condition.
-func paymentNotReadyError(account *billingv1alpha1.BillingAccount) error {
-	why := "billing hasn't reported whether it can pay"
-	if cond := apimeta.FindStatusCondition(account.Status.Conditions, billingv1alpha1.BillingAccountConditionPaymentReady); cond != nil {
-		why = fmt.Sprintf("PaymentReady is %s (%s)", cond.Status, cond.Reason)
-		if cond.Message != "" {
-			why += ": " + cond.Message
-		}
-	}
-	return fmt.Errorf("BillingAccount %q is subscribed once it has a default payment method or payment terms; %s", account.Name, why)
-}
-
-// billingAnchorOn is the billing anchor for subscriptions that bill on day
-// of the month: that day in January 2025 (see subscriptionBillingAnchor).
-func billingAnchorOn(day int) time.Time {
-	return time.Date(2025, time.January, day, 0, 0, 0, 0, time.UTC)
-}
-
-// subscriptionBillingAnchor is the date the account's subscriptions bill
-// from: its invoice day of the month, the 1st
-// under the standard terms, in January 2025. OpenMeter moves an anchor
-// back to the nearest cycle boundary before a subscription starts, so only
-// the day counts, and every plan bills monthly (usageBillingPeriod). The billing profile's anchored alignment
-// says the same, but OpenMeter ignores it (see DesiredBillingProfile).
-func subscriptionBillingAnchor(account *billingv1alpha1.BillingAccount) time.Time {
-	day := billingv1alpha1.StandardPaymentTermsInvoiceDayOfMonth
-	if terms := account.Spec.PaymentTerms; terms != nil && terms.InvoiceDayOfMonth > 0 {
-		day = terms.InvoiceDayOfMonth
-	}
-	return billingAnchorOn(int(day))
-}
-
-func (r *BillingEntitlementReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now()
-	}
-	return systemNow()
 }

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/alpacahq/alpacadecimal"
 	om "github.com/openmeterio/openmeter/api/client/go"
@@ -22,9 +21,11 @@ import (
 )
 
 // This file is the pure translation of a GA Offer snapshot into the OpenMeter
-// objects that bill it: one plan with a single phase, plus the usage features
-// its rate cards point at. It performs no I/O, so every validation failure is
-// reported before anything is written to OpenMeter.
+// plan that would bill it: one plan with a single phase, plus the usage
+// features its rate cards point at. Nothing is written to OpenMeter any more;
+// the usage API server prices usage with the plan's usage rate cards (see
+// OfferUsagePrices), so priced usage costs what OpenMeter's rating would
+// charge for it.
 
 const (
 	// openMeterKeyMaxLen is OpenMeter's limit for feature and rate card keys.
@@ -124,26 +125,6 @@ func stripeTaxCode(sp billingv1alpha1.ServicePricingSnapshot) string {
 		return tax.Code
 	}
 	return ""
-}
-
-// setFeatureIDs points each usage rate card at its feature, given the ids of
-// the created features by key.
-func (m offerMapping) setFeatureIDs(idsByKey map[string]string) error {
-	for _, phase := range m.Plan.Phases {
-		for i := range phase.RateCards {
-			card := &phase.RateCards[i]
-			featureKey, ok := m.CardFeatures[card.Key]
-			if !ok {
-				continue
-			}
-			id, ok := idsByKey[featureKey]
-			if !ok {
-				return fmt.Errorf("rate card %q: feature %q was not created", card.Key, featureKey)
-			}
-			card.Feature = &omv3.FeatureReference{Id: id}
-		}
-	}
-	return nil
 }
 
 // planKeyForOffer is the OpenMeter plan key of an Offer. The UID is stable for
@@ -492,9 +473,7 @@ func (b *mappingBuilder) addFlatFee(sp billingv1alpha1.ServicePricingSnapshot, k
 	if sp.Spec.Amount == "" {
 		return invalidOffer("service pricing %q: %s pricing has no amount", sp.Name, sp.Spec.ChargeType)
 	}
-	// A fee with periods is a rate card like any other: the entitlement
-	// controller removes it from the subscription once its last period ends
-	// (see feeEnds).
+	// A fee with periods is a rate card like any other.
 	discounts, err := resolveDiscount(sp)
 	if err != nil {
 		return err
@@ -583,54 +562,6 @@ func flatFeeKeys(pricings []billingv1alpha1.ServicePricingSnapshot) map[int]stri
 		keys[i] = boundedKey(sanitizeKeyPart(identity), "flat_fee", identity)
 	}
 	return keys
-}
-
-// feeEndsAt is when a Recurring fee charged for periods intervals from
-// startsAt stops: periods intervals after startsAt, on startsAt's day of
-// the month, or the month's last day when it's shorter. It matches
-// billing's validation.FeeEndsAt.
-func feeEndsAt(startsAt time.Time, interval billingv1alpha1.ChargeInterval, periods int32) time.Time {
-	start := startsAt.UTC()
-	months := int(periods)
-	switch interval {
-	case billingv1alpha1.ChargeIntervalQuarterly:
-		months *= 3
-	case billingv1alpha1.ChargeIntervalAnnual:
-		months *= 12
-	}
-	first := time.Date(start.Year(), start.Month()+time.Month(months), 1, 0, 0, 0, 0, time.UTC)
-	day := start.Day()
-	if last := first.AddDate(0, 1, -1).Day(); day > last {
-		day = last
-	}
-	return time.Date(first.Year(), first.Month(), day,
-		start.Hour(), start.Minute(), start.Second(), start.Nanosecond(), time.UTC)
-}
-
-// feeEnds are the Offer's Recurring fees that run for a set number of
-// periods, with when each ends, counted from startsAt, the subscription's
-// start. Keyed by item key, with each fee's name for events.
-func feeEnds(offer *billingv1alpha1.Offer, startsAt time.Time) ([]openmeter.FeeEnd, map[string]string) {
-	var ends []openmeter.FeeEnd
-	names := map[string]string{}
-	keys := flatFeeKeys(offer.Spec.ServicePricings)
-	for i, sp := range offer.Spec.ServicePricings {
-		if sp.Spec.ChargeType != billingv1alpha1.ChargeTypeRecurring || sp.Periods <= 0 {
-			continue
-		}
-		key := keys[i]
-		ends = append(ends, openmeter.FeeEnd{ItemKey: key, EndsAt: feeEndsAt(startsAt, sp.Spec.Interval, sp.Periods)})
-		names[key] = feeDisplayName(sp)
-	}
-	return ends, names
-}
-
-// feeDisplayName is how events name a fee: its display name, or its pricing.
-func feeDisplayName(sp billingv1alpha1.ServicePricingSnapshot) string {
-	if sp.Spec.DisplayName != "" {
-		return sp.Spec.DisplayName
-	}
-	return sp.Name
 }
 
 // feeInArrears reports whether a fee is billed in arrears: a Recurring fee

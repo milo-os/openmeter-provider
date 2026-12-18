@@ -5,30 +5,16 @@ metadata:
 spec:
   description: |
     Exercises BillingAccountReconciler end to end against a real OpenMeter
-    instance: create (customer + per-account BillingProfile), confirm the
-    customer converges, bind projects and supersede one without the
-    customer's usage attribution changing (usage is attributed by customer
-    key, not by project subject keys), update a mutable field
-    (contactInfo.email), attach a default payment method and confirm Stripe
-    app data syncs, lose it again and confirm the stale payment method is
-    cleared, then delete and confirm the customer, BillingProfile, and
-    BillingProfile-customer override are all removed.
+    instance: create (customer), confirm the customer converges, bind
+    projects and supersede one without the customer's usage attribution
+    changing (usage is attributed by customer key, not by project subject
+    keys), update a mutable field (contactInfo.email), then delete and
+    confirm the customer is removed.
 
     This cluster runs only openmeter-provider + OpenMeter, not billing's own
-    controllers or stripe-provider — so several things this reconciler reads
-    (BillingAccountBinding.status.phase, PaymentMethod/StripePaymentMethod
-    status, BillingAccount's own DefaultPaymentMethodReady condition) are
-    fabricated directly via `patch` steps rather than produced by a real
-    upstream controller. Each fixture file that does this says so.
-
-    Per-account BillingProfile creation additionally requires an org-wide
-    default BillingProfile (with Apps installed) to already exist on this
-    OpenMeter instance — an ops/deployment precondition this reconciler does
-    not provision (see TODO.md). Nothing in this e2e setup provisions one
-    either (installing an App is its own non-trivial flow), so
-    verify-billing-profile.sh checks for that precondition and SKIPS (not
-    fails) the BillingProfile-specific assertions when it's absent, logging
-    why. Everything else in this test does not depend on it.
+    controllers — so BillingAccountBinding.status.phase is fabricated
+    directly via `patch` steps rather than produced by a real upstream
+    controller. Each fixture file that does this says so.
 
     BillingAccount is namespaced (unlike the cluster-scoped MeterDefinition);
     the namespace bound below applies to every resource in this test.
@@ -66,10 +52,7 @@ spec:
         "namespace/name" since contactInfo carries neither businessName nor
         name), primaryEmail, currency, with no projects attributed yet.
         Also confirm a Synced event was emitted — proof the whole Reconcile
-        (customer + BillingProfile + Stripe app data + invoice sync) ran to
-        completion without error on at least one pass, not just the customer
-        sync in isolation — and check the per-account BillingProfile (see
-        verify-billing-profile.sh for why this step can legitimately skip).
+        ran to completion without error on at least one pass.
       try:
         - apply:
             file: billingaccount.yaml
@@ -81,7 +64,6 @@ spec:
               metadata:
                 name: e2e-billingaccount
                 (finalizers[?@ == 'openmeter.miloapis.com/customer-link']): ['openmeter.miloapis.com/customer-link']
-                (finalizers[?@ == 'openmeter.miloapis.com/billing-profile']): ['openmeter.miloapis.com/billing-profile']
         - assert:
             timeout: 20s
             resource:
@@ -106,26 +88,19 @@ spec:
                 value: ($customerKey)
             content: |
               sh verify-customer.sh "$CUSTOMER_KEY" openmeter-system/e2e-billingaccount initial@example.com USD
-        - script:
-            timeout: 35s
-            content: |
-              sh verify-billing-profile.sh e2e-billingaccount "$NAMESPACE"
 
     - name: binding projects never changes the customer's usage attribution
       description: |
         Usage is attributed by customer key: the submission consumer rewrites
         each usage event's subject to the BillingAccount UID (resolved from
         billing's billingaccountref extension). Project bindings therefore
-        never reach the OpenMeter customer — which matters because OpenMeter
-        refuses to change a customer's subject keys while it has a live
-        subscription, so syncing projects would freeze an account's project
-        set the moment it subscribed.
+        never reach the OpenMeter customer.
 
         Bind two projects (patched Active, simulating billing's controller),
         supersede one, then delete both; after each change, give the
         reconcile time to run (the BillingAccount is re-synced on its own
-        events and every 10 minutes, so the wait covers the binding-driven
-        status writes billing would make) and confirm subjectKeys is still
+        events, so the wait covers the binding-driven status writes billing
+        would make) and confirm subjectKeys is still
         exactly empty.
       try:
         - script:
@@ -239,163 +214,43 @@ spec:
 
     - name: confirm the reconcile loop has actually settled
       description: |
-        Sample the customer's and the per-account BillingProfile's updatedAt,
-        wait out several reconciles, and fail if either moved.
+        Sample the customer's updatedAt, wait out several reconciles, and
+        fail if it moved.
 
-        This is the assertion that was missing when two never-converging
-        drift checks shipped — the BillingProfile one comparing against a
-        collection alignment OpenMeter silently rewrites, and the customer
-        one comparing against an email a replace-PUT never cleared. Both
-        rewrote remote state on every single reconcile forever while every
-        other assertion in this suite stayed green, because the end state
-        still looked right. Only quiescence catches that class of bug.
+        This is the assertion that was missing when a never-converging drift
+        check shipped, comparing against an email a replace-PUT never
+        cleared. It rewrote remote state on every single reconcile forever
+        while every other assertion in this suite stayed green, because the
+        end state still looked right. Only quiescence catches that class of
+        bug.
       try:
         - script:
             content: |
               kubectl get billingaccount e2e-billingaccount -n "$NAMESPACE" -o jsonpath='{.metadata.uid}'
             outputs:
               - name: customerKey
-                value: ($stdout)
-        - script:
-            content: |
-              kubectl get billingaccount e2e-billingaccount -n "$NAMESPACE" -o jsonpath='{.metadata.annotations.openmeter\.miloapis\.com/billing-profile-id}'
-            outputs:
-              - name: billingProfileId
                 value: ($stdout)
         - script:
             timeout: 40s
             env:
               - name: CUSTOMER_KEY
                 value: ($customerKey)
-              - name: BILLING_PROFILE_ID
-                value: ($billingProfileId)
             content: |
-              sh verify-converged.sh "$CUSTOMER_KEY" "$BILLING_PROFILE_ID"
-
-    - name: attach a default payment method and confirm Stripe app data syncs
-      description: |
-        Fabricate an Active PaymentMethod + StripePaymentMethod (see their
-        files for why), point spec.defaultPaymentMethodRef at the
-        PaymentMethod, and patch BillingAccount.status.conditions with
-        DefaultPaymentMethodReady=True (simulating billing's own
-        controller). Poll OpenMeter and confirm the customer's Stripe app
-        data now carries the resolved stripeCustomerId/
-        stripeDefaultPaymentMethodId — proof resolveStripeCustomer's
-        PaymentMethod → StripePaymentMethod resolution chain and
-        EnsureCustomerStripeAppData both work end to end.
-
-        The ids themselves come from resolve-stripe-customer.sh, not a
-        fixed placeholder: OpenMeter validates them against whatever app
-        actually backs the org's default BillingProfile. Against Sandbox
-        (no real validation) a placeholder is fine; against a real Stripe
-        app (see `task dev:install-stripe-app`) OpenMeter genuinely checks
-        the customer/payment-method exist in Stripe, so the script creates
-        a real test-mode customer + attaches Stripe's built-in pm_card_visa
-        test token in that case.
-      try:
-        - script:
-            content: |
-              kubectl get billingaccount e2e-billingaccount -n "$NAMESPACE" -o jsonpath='{.metadata.uid}'
-            outputs:
-              - name: customerKey
-                value: ($stdout)
-        - script:
-            content: |
-              sh resolve-stripe-customer.sh "$NAMESPACE" customerId
-            outputs:
-              - name: stripeCustomerId
-                value: ($stdout)
-        - script:
-            content: |
-              sh resolve-stripe-customer.sh "$NAMESPACE" paymentMethodId
-            outputs:
-              - name: stripePaymentMethodId
-                value: ($stdout)
-        - apply:
-            file: paymentmethod.yaml
-        - patch:
-            file: paymentmethod-active.yaml
-            subresource: status
-        - apply:
-            file: stripepaymentmethod.yaml
-        - patch:
-            file: stripepaymentmethod-active.yaml
-            subresource: status
-        - apply:
-            file: billingaccount-with-payment-method.yaml
-        - patch:
-            file: billingaccount-payment-method-ready.yaml
-            subresource: status
-        - script:
-            timeout: 35s
-            env:
-              - name: CUSTOMER_KEY
-                value: ($customerKey)
-              - name: STRIPE_CUSTOMER_ID
-                value: ($stripeCustomerId)
-              - name: STRIPE_PAYMENT_METHOD_ID
-                value: ($stripePaymentMethodId)
-            content: |
-              sh verify-stripe-app-data.sh "$CUSTOMER_KEY" "$STRIPE_CUSTOMER_ID" "$STRIPE_PAYMENT_METHOD_ID"
-
-    - name: lose the default payment method and confirm the stale one is cleared
-      description: |
-        Patch DefaultPaymentMethodReady to False (simulating billing's own
-        controller once the default PaymentMethod is no longer usable).
-        stripe-provider detaches the card in that case, and OpenMeter puts
-        the stored stripeDefaultPaymentMethodId on every Stripe invoice, so
-        the reconciler must re-upsert the same Stripe customer WITHOUT a
-        payment method rather than leave the old one in place.
-        resolve-stripe-customer.sh is re-run only to recover the Stripe
-        customer id (cached from the previous step).
-      try:
-        - script:
-            content: |
-              kubectl get billingaccount e2e-billingaccount -n "$NAMESPACE" -o jsonpath='{.metadata.uid}'
-            outputs:
-              - name: customerKey
-                value: ($stdout)
-        - script:
-            content: |
-              sh resolve-stripe-customer.sh "$NAMESPACE" customerId
-            outputs:
-              - name: stripeCustomerId
-                value: ($stdout)
-        - patch:
-            file: billingaccount-payment-method-not-ready.yaml
-            subresource: status
-        - script:
-            timeout: 35s
-            env:
-              - name: CUSTOMER_KEY
-                value: ($customerKey)
-              - name: STRIPE_CUSTOMER_ID
-                value: ($stripeCustomerId)
-            content: |
-              sh verify-stripe-payment-method-cleared.sh "$CUSTOMER_KEY" "$STRIPE_CUSTOMER_ID"
+              sh verify-converged.sh "$CUSTOMER_KEY"
 
     - name: delete the BillingAccount and confirm everything is removed
       description: |
-        Capture the customer key and billing-profile-id annotation before
-        deleting (a deleted BillingAccount can't be `kubectl get` afterward),
-        delete the BillingAccount, confirm the object itself is gone (both
-        finalizers released), and poll OpenMeter to confirm DeleteCustomer
-        and the billing-profile cleanup (override + BillingProfile) actually
-        reached it rather than the finalizers being dropped for some other
-        reason. verify-billing-profile-deleted.sh no-ops if no BillingProfile
-        was ever created (see the earlier skip note).
+        Capture the customer key before deleting (a deleted BillingAccount
+        can't be `kubectl get` afterward), delete the BillingAccount, confirm
+        the object itself is gone (its finalizer released), and poll
+        OpenMeter to confirm DeleteCustomer actually reached it rather than
+        the finalizer being dropped for some other reason.
       try:
         - script:
             content: |
               kubectl get billingaccount e2e-billingaccount -n "$NAMESPACE" -o jsonpath='{.metadata.uid}'
             outputs:
               - name: customerKey
-                value: ($stdout)
-        - script:
-            content: |
-              kubectl get billingaccount e2e-billingaccount -n "$NAMESPACE" -o jsonpath='{.metadata.annotations.openmeter\.miloapis\.com/billing-profile-id}'
-            outputs:
-              - name: billingProfileId
                 value: ($stdout)
         - delete:
             ref:
@@ -415,10 +270,3 @@ spec:
                 value: ($customerKey)
             content: |
               sh verify-deleted.sh "$CUSTOMER_KEY"
-        - script:
-            timeout: 25s
-            env:
-              - name: BILLING_PROFILE_ID
-                value: ($billingProfileId)
-            content: |
-              sh verify-billing-profile-deleted.sh "$BILLING_PROFILE_ID"

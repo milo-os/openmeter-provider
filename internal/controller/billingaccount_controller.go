@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,24 +15,19 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/finalizer"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
-	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
@@ -55,31 +49,15 @@ const (
 	// will never be settled). Set to "true" on a deleting account, it makes
 	// the finalizer release without the rest of the teardown: the customer,
 	// its subject keys and its invoices are left in place and have to be
-	// cleaned up by hand. Two things are still done, best effort: its
-	// subscriptions are canceled, and its Stripe app data is removed, since
-	// OpenMeter links a Stripe customer to one live customer only and the
-	// left-behind customer would otherwise keep a new account for the same
-	// Stripe customer from being billed.
+	// cleaned up by hand. One thing is still done, best effort: its
+	// subscriptions are canceled.
 	ForceDeleteAnnotation = "openmeter.miloapis.com/force-delete"
 
-	// syncedRequeueAfter re-runs a successfully synced account periodically.
-	// OpenMeter invoice status changes (issued, paid, overdue) have no event
-	// that reaches this controller, so without it they would only reach the
-	// Milo Invoice on an unrelated BillingAccount/binding/payment-method
-	// event or the manager's 10h resync.
-	syncedRequeueAfter = 10 * time.Minute
-
-	// subscriptionChangeRecheckAfter is how soon a synced account is
-	// re-reconciled while one of its subscriptions changed within the last
-	// subscriptionChangeRecheckWindow. OpenMeter invoices one-time fees and
-	// other charges billed in advance as soon as a subscription starts or
-	// changes, and staff expect that invoice to show up in Milo straight
-	// away, not at the next syncedRequeueAfter.
-	subscriptionChangeRecheckAfter = 30 * time.Second
-	// subscriptionChangeRecheckWindow is how long after a subscription
-	// change the account is re-reconciled every
-	// subscriptionChangeRecheckAfter.
-	subscriptionChangeRecheckWindow = 5 * time.Minute
+	// BillingProfileFinalizer is the finalizer the provider put on every
+	// BillingAccount while it kept a billing profile for each. It's taken
+	// off: OpenMeter no longer invoices, so the profiles are left as they
+	// are.
+	BillingProfileFinalizer = "openmeter.miloapis.com/billing-profile"
 
 	// customerNameMaxLength is OpenMeter's limit on a customer name (1-256
 	// characters in api/openapi.yaml's CustomerCreate/CustomerReplaceUpdate;
@@ -97,14 +75,6 @@ const (
 	// EventReasonForceDeleted: ForceDeleteAnnotation released the finalizer
 	// without any OpenMeter cleanup.
 	EventReasonForceDeleted = "ForceDeleted"
-	// EventReasonStripeCustomerMissing: the account is billed by invoice (an
-	// active Invoice BillingArrangement), but OpenMeter has no Stripe
-	// customer for it, so OpenMeter's Stripe app can't invoice it.
-	EventReasonStripeCustomerMissing = "StripeCustomerMissing"
-	// EventReasonStripeAppNotConfigured: the customer's billing profile has
-	// no Stripe app (e.g. a Sandbox install), so Stripe app data can't be
-	// synced.
-	EventReasonStripeAppNotConfigured = "StripeAppNotConfigured"
 
 	// finalizerReasonWaitingForSubscriptions is the FinalizerWaitingError
 	// reason while the customer still has a live subscription.
@@ -256,52 +226,20 @@ func (n *notices) forgetPrefix(prefix string) {
 }
 
 // BillingAccountReconciler reconciles a billing.miloapis.com/v1alpha1
-// BillingAccount into an OpenMeter customer via the openmeter.Client. State
-// surfacing happens via Kubernetes Events — the reconciler does NOT write to
-// BillingAccount.status: billing's own controller owns Phase/Conditions/
-// LinkedProjectsCount there, and we deliberately avoid a dual-writer race on
-// those fields.
+// BillingAccount into an OpenMeter customer via the openmeter.Client. Usage
+// is attributed to the customer (its key is the account's UID), and the usage
+// API server reads it from there. State surfacing happens via Kubernetes
+// Events: the reconciler does NOT write to BillingAccount.status, which
+// billing's own controller owns.
 //
-// It also syncs Milo Invoice resources from OpenMeter's own invoices (see
-// invoice_sync.go) and, once the account's default payment method is
-// Active, upserts the customer's Stripe app data (see stripe_customer.go) —
-// unlike amberflo-provider, this is an immediate assignment rather than a
-// scheduled future switch, since OpenMeter has no equivalent concept — and
-// clears the stored default payment method again once there is no usable
-// one.
-//
-// A synced account is re-reconciled every syncedRequeueAfter so OpenMeter
-// invoice status changes reach the Milo Invoices, and every
-// subscriptionChangeRecheckAfter for a few minutes after one of its
-// subscriptions is created or changed, so an invoice OpenMeter issues for it
-// straight away (a one-time fee, say) shows up within seconds.
-//
-// spec.paymentTerms IS synced, via a per-account BillingProfile (see
-// billingprofile_sync.go) — but only partly: OpenMeter honors netDays
-// (Workflow.Invoicing.DueAfter) and silently discards the collection
-// alignment carrying invoiceFrequency/invoiceDayOfMonth, verified live
-// against a real instance. See DesiredBillingProfile's field docs. The
-// invoice day instead reaches OpenMeter as each new subscription's billing
-// anchor (see subscriptionBillingAnchor).
-//
-// spec.taxIds is NOT synced: it has no per-customer home on OpenMeter (tax
-// identity lives only on a BillingProfile's Supplier, and as a read-only
-// per-invoice snapshot) — see TODO.md.
+// OpenMeter doesn't invoice: billing builds and sends every invoice, so the
+// customer carries no billing profile, Stripe customer or payment terms.
 type BillingAccountReconciler struct {
 	client.Client
 
 	// OpenMeterClient is the typed wrapper around the OpenMeter REST API.
 	// Shared with MeterDefinitionReconciler at startup.
 	OpenMeterClient openmeter.Client
-
-	// Stripe reads the accounts' invoices from Stripe: the links, numbers
-	// and amounts of OpenMeter's, and those staff create there (see
-	// reconcileStripeInvoices).
-	Stripe StripeInvoices
-
-	// InvoiceWriter, when set, has the accounts it covers invoiced through
-	// stripe-provider's invoice writer (see invoice_writer.go).
-	InvoiceWriter *InvoiceWriter
 
 	// Recorder emits Kubernetes events onto reconciled BillingAccounts.
 	Recorder record.EventRecorder
@@ -311,29 +249,18 @@ type BillingAccountReconciler struct {
 	// customerLinkFinalizer's Finalize method for the cleanup itself).
 	Finalizers finalizer.Finalizers
 
-	// Now returns the current time; time.Now when unset.
-	Now func() time.Time
-
 	// Log is the reconciler-scoped logger. Each Reconcile call derives a
 	// per-reconcile logger with account/namespace/customerKey values.
 	Log logr.Logger
 
-	// notices de-duplicates per-account events for conditions that persist
-	// across reconciles (StripeCustomerMissing, StripeAppNotConfigured) and
-	// records the last synced fingerprint behind
-	// the Synced event. Keyed by "<namespace>/<name>/<kind>".
+	// notices de-duplicates per-account SyncFailed events and records the
+	// last synced fingerprint behind the Synced event. Keyed by
+	// "<namespace>/<name>/<kind>".
 	notices notices
 }
 
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingaccounts,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingaccounts/finalizers,verbs=update
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingaccounts/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeinvoices,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoices,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoices/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=billing.miloapis.com,resources=paymentmethods,verbs=get;list;watch
-// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripepaymentmethods,verbs=get;list;watch
-// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripecustomers,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 // Reconcile runs a single sync iteration for a BillingAccount.
@@ -344,7 +271,6 @@ func (r *BillingAccountReconciler) Reconcile(ctx context.Context, req reconcile.
 	if err := r.Get(ctx, req.NamespacedName, &account); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.notices.forgetPrefix(noticePrefix(req.NamespacedName))
-			forgetInvoiceWriterMetrics(req.Namespace, req.Name)
 			return ctrl.Result{}, nil
 		}
 		logger.Error(err, "failed to get BillingAccount")
@@ -353,6 +279,16 @@ func (r *BillingAccountReconciler) Reconcile(ctx context.Context, req reconcile.
 
 	customerKey := openmeter.CustomerKey(account.UID)
 	logger = logger.WithValues("uid", account.UID, "customerKey", customerKey)
+
+	if controllerutil.RemoveFinalizer(&account, BillingProfileFinalizer) {
+		if err := r.Update(ctx, &account); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		return ctrl.Result{}, nil
+	}
 
 	// Run finalizers: adds the finalizers if absent (and not being deleted),
 	// or — if being deleted — runs each registered Finalize and drops the
@@ -408,71 +344,14 @@ func (r *BillingAccountReconciler) Reconcile(ctx context.Context, req reconcile.
 	if err != nil {
 		return r.handleOpenMeterCustomerError(&account, "EnsureCustomer", err)
 	}
-	// Resolved once and reused below: every call past this point needs
-	// OpenMeter's internal id, not customerKey — several endpoints
-	// (UpsertBillingProfileCustomerOverride, EnsureCustomerStripeAppData,
-	// ListInvoices) only accept the internal id and reject the external key
-	// (see CustomerKey/CustomerID's doc comments in client.go for why both
-	// exist). customerKey itself is still needed below, but only for
-	// reconcileBillingProfile's own AccountKey dedup tag — an unrelated use
-	// that predates and isn't replaceable by this id.
-	customerID := openmeter.CustomerID(customer.Id)
-
-	// The customer must exist before anything below can reference it, so
-	// that one failure aborts. The three syncs that follow are independent
-	// of each other, though, so they're all attempted and their failures
-	// aggregated rather than short-circuiting: previously a single wedged
-	// subsystem silently blocked the others (a Stripe app-data precondition
-	// failure stopped invoice sync entirely on every pass, and suppressed
-	// the Synced event with it), which made one broken thing look like
-	// several.
-	var syncErrs []error
-
-	// The invoice writer's app is resolved first: without it, the profile
-	// sync would move a covered account back to the default profile's apps.
-	invoiceWriterWaiting := false
-	writerApp, err := r.invoiceWriterApp(ctx, &account)
-	if err != nil {
-		syncErrs = append(syncErrs, err)
-	} else if err := r.reconcileBillingProfile(ctx, &account, customerKey, customerID, writerApp); err != nil {
-		syncErrs = append(syncErrs, fmt.Errorf("reconcile billing profile: %w", err))
-	} else if invoiceWriterWaiting, err = r.reconcileInvoiceWriter(ctx, &account, customerID, writerApp); err != nil {
-		syncErrs = append(syncErrs, fmt.Errorf("invoice writer: %w", err))
-	}
-
-	// OpenMeter's Stripe app needs the account's Stripe customer; an
-	// account on the invoice writer doesn't use that app, and
-	// stripe-provider has the customer.
-	stripeState := "invoice-writer"
-	if writerApp == "" {
-		stripeState, err = r.reconcileStripeAppData(ctx, logger, &account, customerID)
-		if err != nil {
-			syncErrs = append(syncErrs, err)
-		}
-	}
-
-	if err := r.reconcileInvoices(ctx, &account, customerID); err != nil {
-		syncErrs = append(syncErrs, fmt.Errorf("reconcile invoices: %w", err))
-	}
-
-	if len(syncErrs) > 0 {
-		// errors.Join keeps every failure inspectable: IsPermanent/
-		// IsTransient use errors.As, which walks a joined tree, so the
-		// event classifies the aggregate as permanent if ANY member is and
-		// transient when they all are.
-		return r.handleOpenMeterCustomerError(&account, "sync", errors.Join(syncErrs...))
-	}
 	// A later failure is reported again, even with the same message.
 	r.notices.forget(noticePrefix(req.NamespacedName) + EventReasonSyncFailed)
 
 	// Synced is reported on the first successful sync this process sees for
 	// the account, and afterwards only when the synced state actually
-	// changed. billing's own status writes and the periodic requeue below
-	// re-run this reconcile constantly; emitting on every pass buried the
-	// events that matter. Not a GenerationChanged predicate: this reconcile
-	// legitimately reacts to status (DefaultPaymentMethodReady,
-	// paymentArrangement).
-	fingerprint := r.syncFingerprint(ctx, &account, customer, stripeState)
+	// changed. billing's own status writes re-run this reconcile constantly;
+	// emitting on every pass buried the events that matter.
+	fingerprint := customer.Id + "|" + customer.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	if r.notices.changed(noticePrefix(req.NamespacedName)+EventReasonSynced, fingerprint) {
 		logger.Info("reconciled billing account")
 		if r.Recorder != nil {
@@ -485,44 +364,7 @@ func (r *BillingAccountReconciler) Reconcile(ctx context.Context, req reconcile.
 	} else {
 		logger.V(1).Info("billing account already in sync")
 	}
-	requeue := r.syncedRequeue(ctx, &account)
-	if invoiceWriterWaiting && invoiceWriterRequeue < requeue {
-		requeue = invoiceWriterRequeue
-	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
-}
-
-// syncedRequeue is when a synced account is reconciled again:
-// subscriptionChangeRecheckAfter while one of its entitlements'
-// subscriptions changed within subscriptionChangeRecheckWindow
-// (SubscriptionChangedAnnotation), otherwise syncedRequeueAfter.
-func (r *BillingAccountReconciler) syncedRequeue(ctx context.Context, account *billingv1alpha1.BillingAccount) time.Duration {
-	var entitlements billingv1alpha1.BillingEntitlementList
-	if err := r.List(ctx, &entitlements, client.InNamespace(account.Namespace),
-		client.MatchingFields{EntitlementBillingAccountRefField: account.Name}); err != nil {
-		log.FromContext(ctx).Error(err, "list the account's entitlements")
-		return syncedRequeueAfter
-	}
-	now := r.now()
-	for i := range entitlements.Items {
-		changedAt, err := time.Parse(time.RFC3339, entitlements.Items[i].Annotations[SubscriptionChangedAnnotation])
-		if err != nil {
-			continue
-		}
-		// A subscription starting shortly is rechecked until the window
-		// after its start ends.
-		if since := now.Sub(changedAt); since < subscriptionChangeRecheckWindow {
-			return subscriptionChangeRecheckAfter
-		}
-	}
-	return syncedRequeueAfter
-}
-
-func (r *BillingAccountReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now()
-	}
-	return systemNow()
+	return ctrl.Result{}, nil
 }
 
 // noticePrefix is the per-account key prefix for BillingAccountReconciler's
@@ -531,51 +373,10 @@ func noticePrefix(nn types.NamespacedName) string {
 	return nn.String() + "/"
 }
 
-// syncFingerprint summarizes the remote state a successful reconcile
-// converged to: the customer (its UpdatedAt moves on every write), the
-// billing-profile link, the Stripe app data, and the account's Milo
-// Invoices. Two equal fingerprints mean the pass changed nothing worth a
-// Synced event.
-func (r *BillingAccountReconciler) syncFingerprint(
-	ctx context.Context,
-	account *billingv1alpha1.BillingAccount,
-	customer om.Customer,
-	stripeState string,
-) string {
-	parts := []string{
-		customer.Id,
-		customer.UpdatedAt.UTC().Format(time.RFC3339Nano),
-		account.Annotations[BillingProfileIDAnnotation],
-		account.Annotations[OpenMeterCustomerIDAnnotation],
-		stripeState,
-	}
-	var invoices billingv1alpha1.InvoiceList
-	if err := r.List(ctx, &invoices, client.InNamespace(account.Namespace)); err != nil {
-		// Only costs a missed (or extra) Synced event.
-		log.FromContext(ctx).V(1).Info("listing invoices for the sync fingerprint failed", "err", err.Error())
-	} else {
-		var inv []string
-		for i := range invoices.Items {
-			item := &invoices.Items[i]
-			if item.Spec.BillingAccountRef.Name != account.Name {
-				continue
-			}
-			inv = append(inv, fmt.Sprintf("%s=%s/%s", item.Name, item.Status.Phase, item.Status.Total))
-		}
-		sort.Strings(inv)
-		parts = append(parts, inv...)
-	}
-	return strings.Join(parts, "|")
-}
-
 // handleOpenMeterCustomerError emits a SyncFailed event and returns the
 // error for controller-runtime to log, count and retry with backoff.
 // Mirrors handleOpenMeterError in meterdefinition_controller.go (and reuses
-// its event-reason constants), specialized to BillingAccount. Shared across
-// every OpenMeter write in Reconcile (EnsureCustomer, the billing profile,
-// Stripe app data, invoices) — operation names the specific call that
-// failed so the error doesn't misattribute e.g. a Stripe app-data failure
-// to EnsureCustomer.
+// its event-reason constants), specialized to BillingAccount.
 //
 // The event is emitted only when the failure changes, not on every retry:
 // controller-runtime already logs each attempt, and a persistent failure
@@ -665,9 +466,7 @@ func truncateCustomerName(name string) string {
 	return string(runes[:customerNameMaxLength-utf8.RuneCountInString(suffix)]) + suffix
 }
 
-// SetupWithManager registers the reconciler with mgr, wiring a watch on
-// BillingAccount and map-func watches that enqueue the parent BillingAccount
-// when one of its payment methods changes.
+// SetupWithManager registers the reconciler with mgr.
 func (r *BillingAccountReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Client == nil {
 		r.Client = mgr.GetClient()
@@ -686,51 +485,11 @@ func (r *BillingAccountReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("registering finalizer: %w", err)
 	}
-	if err := r.Finalizers.Register(BillingProfileFinalizer, &billingProfileFinalizer{
-		OpenMeterClient: r.OpenMeterClient,
-		Recorder:        r.Recorder,
-	}); err != nil {
-		return fmt.Errorf("registering finalizer: %w", err)
-	}
 
-	b := ctrl.NewControllerManagedBy(mgr).
+	return ctrl.NewControllerManagedBy(mgr).
 		Named(billingAccountControllerName).
 		For(&billingv1alpha1.BillingAccount{}).
-		Watches(&billingv1alpha1.PaymentMethod{},
-			handler.EnqueueRequestsFromMapFunc(mapPaymentMethodToAccount),
-		).
-		Watches(&stripev1alpha1.StripePaymentMethod{},
-			handler.EnqueueRequestsFromMapFunc(r.mapStripePaymentMethodToAccount),
-		).
-		// stripe-provider publishing the Stripe customer for an account
-		// with no card is what lets it be invoiced.
-		Watches(&stripev1alpha1.StripeCustomer{},
-			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(),
-				&billingv1alpha1.BillingAccount{}, handler.OnlyControllerOwner()),
-		).
-		// A subscription just created or changed may have been invoiced
-		// already: check the account now, then every
-		// subscriptionChangeRecheckAfter for a while (see syncedRequeue).
-		Watches(&billingv1alpha1.BillingEntitlement{},
-			handler.EnqueueRequestsFromMapFunc(mapEntitlementToAccount),
-			builder.WithPredicates(subscriptionChangedPredicate()),
-		)
-
-	// stripe-provider writing, finalizing or being paid for an invoice moves
-	// its OpenMeter invoice on (see invoice_writer.go). Watched only where
-	// stripe-provider serves StripeInvoice: a watch on a kind that isn't
-	// served stops the controller from starting at all.
-	sigvk := stripev1alpha1.GroupVersion.WithKind("StripeInvoice")
-	switch _, err := mgr.GetRESTMapper().RESTMapping(sigvk.GroupKind(), sigvk.Version); {
-	case err == nil:
-		b = b.Watches(&stripev1alpha1.StripeInvoice{}, handler.EnqueueRequestsFromMapFunc(mapStripeInvoiceToAccount))
-	case !apimeta.IsNoMatchError(err):
-		return fmt.Errorf("look up %s: %w", sigvk, err)
-	case r.InvoiceWriter != nil:
-		return fmt.Errorf("invoiceWriter is set, but stripe-provider's %s API isn't served", sigvk)
-	}
-
-	return b.Complete(r)
+		Complete(r)
 }
 
 // customerLinkFinalizer tears down the OpenMeter customer for a BillingAccount
@@ -760,10 +519,9 @@ type customerLinkFinalizer struct {
 // Finalize tears down the account's OpenMeter customer, in an order that
 // matters:
 //
-//  1. Cancel every live subscription and confirm none is left. Self-
-//     sufficient on purpose: the BillingEntitlement controller also cancels
-//     them when the account is deleting, but nothing guarantees it has run
-//     (or exists) by now. While a subscription is live, OpenMeter keeps
+//  1. Cancel every live subscription and confirm none is left. The provider
+//     no longer makes subscriptions, but a customer may still have one from
+//     before billing built every invoice. While a subscription is live, OpenMeter keeps
 //     adding gathering lines and — with progressive billing, its default —
 //     each pending-lines pass below would cut yet another small invoice.
 //     OpenMeter also refuses steps 3 and 4 while one is active.
@@ -797,21 +555,15 @@ func (f *customerLinkFinalizer) Finalize(ctx context.Context, obj client.Object)
 
 	if account.Annotations[ForceDeleteAnnotation] == "true" {
 		// Annotations are writable by whoever can edit the account, so the
-		// escape hatch must never leave a subscription billing a deleted
+		// escape hatch must never leave a subscription running for a deleted
 		// account: canceling is attempted first, best effort.
 		if err := f.OpenMeterClient.CancelSubscriptions(ctx, customerKey); err != nil {
 			logger.Error(err, "force-delete: canceling subscriptions failed; releasing anyway")
 		}
-		// The customer stays behind, so its Stripe customer is unlinked:
-		// a new account for the same Stripe customer could not be billed
-		// otherwise.
-		if err := f.OpenMeterClient.DeleteCustomerStripeAppData(ctx, customerKey); err != nil {
-			logger.Error(err, "force-delete: removing the customer's Stripe app data failed; releasing anyway")
-		}
 		logger.Info("force-delete annotation set; releasing the finalizer without the remaining OpenMeter cleanup",
 			"annotation", ForceDeleteAnnotation)
 		f.event(account, "Warning", EventReasonForceDeleted, fmt.Sprintf(
-			"%s=true: finalizer released after a best-effort subscription cancel and Stripe unlink; customer %s (its subject keys and invoices) is left in OpenMeter and must be cleaned up by hand",
+			"%s=true: finalizer released after a best-effort subscription cancel; customer %s (its subject keys and invoices) is left in OpenMeter and must be cleaned up by hand",
 			ForceDeleteAnnotation, customerKey))
 		f.notices.forget(invoicesNoticeKey)
 		return finalizer.Result{}, nil
@@ -909,34 +661,4 @@ func liveSubscriptionIDs(subs []om.Subscription) []string {
 		}
 	}
 	return live
-}
-
-// mapEntitlementToAccount enqueues the BillingAccount a BillingEntitlement
-// belongs to.
-func mapEntitlementToAccount(_ context.Context, obj client.Object) []reconcile.Request {
-	be, ok := obj.(*billingv1alpha1.BillingEntitlement)
-	if !ok || be.Spec.BillingAccountRef.Name == "" {
-		return nil
-	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{
-		Namespace: be.Namespace, Name: be.Spec.BillingAccountRef.Name,
-	}}}
-}
-
-// subscriptionChangedPredicate passes BillingEntitlement events that record
-// a new subscription change (SubscriptionChangedAnnotation), and nothing
-// else: the account reconcile doesn't otherwise depend on entitlements.
-func subscriptionChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
-			_, ok := e.Object.GetAnnotations()[SubscriptionChangedAnnotation]
-			return ok
-		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			newAt, ok := e.ObjectNew.GetAnnotations()[SubscriptionChangedAnnotation]
-			return ok && newAt != e.ObjectOld.GetAnnotations()[SubscriptionChangedAnnotation]
-		},
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
 }

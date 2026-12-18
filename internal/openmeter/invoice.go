@@ -39,11 +39,6 @@ const (
 // whose deletion failed. OpenMeter only lets it be deleted again.
 const invoiceExtendedStatusDeleteFailed = "delete.failed"
 
-// IsInvoiceDeleted reports whether inv has been deleted in OpenMeter.
-func IsInvoiceDeleted(inv om.Invoice) bool {
-	return inv.Status == InvoiceStatusDeleted || inv.DeletedAt != nil
-}
-
 // ListInvoices returns every non-deleted invoice OpenMeter has for the
 // customer identified by customerID, most-recent first. An empty (nil)
 // slice with a nil error means the customer has no invoices yet — that is a
@@ -54,21 +49,12 @@ func IsInvoiceDeleted(inv om.Invoice) bool {
 // external key — confirmed by the server: passing an external key here
 // 400s with "parameter \"customers\" in query has an error: ... string
 // doesn't match the regular expression \"^[0-7[][0-9A-HJKMNP-TV-Za-hjkmnp-
-// tv-z]{25}$\"" (the same ULID pattern
-// UpsertBillingProfileCustomerOverride's doc comment documents).
+// tv-z]{25}$\"".
 //
 // Results are filtered client-side as well as by the server-side Customers
 // query param — see invoiceBelongsToCustomer.
 func (c *client) ListInvoices(ctx context.Context, customerID CustomerID) ([]om.Invoice, error) {
 	return c.listInvoices(ctx, customerID, false)
-}
-
-// ListInvoicesIncludingDeleted is ListInvoices with deleted invoices
-// included (OpenMeter's includeDeleted). The invoice projection needs it to
-// tell an invoice that was deleted — whose Milo Invoice must be closed out
-// — from one that is merely missing from the response.
-func (c *client) ListInvoicesIncludingDeleted(ctx context.Context, customerID CustomerID) ([]om.Invoice, error) {
-	return c.listInvoices(ctx, customerID, true)
 }
 
 func (c *client) listInvoices(ctx context.Context, customerID CustomerID, includeDeleted bool) ([]om.Invoice, error) {
@@ -210,7 +196,7 @@ var finalInvoiceStatuses = []om.InvoiceStatus{
 //     "nothing billable" (a 400 with code invoice_create_no_lines) is not
 //     an error. A gathering invoice that survives — it still holds lines
 //     whose invoiceAt is in the future — cannot be deleted through the API
-//     and is reported as outstanding until subscription sync removes them;
+//     and is reported as outstanding until OpenMeter removes them;
 //   - draft invoices with a zero total are deleted — nothing is owed, and
 //     ending a subscription early leaves one behind for every closed period;
 //   - invoices already being deleted are waited for, and ones whose

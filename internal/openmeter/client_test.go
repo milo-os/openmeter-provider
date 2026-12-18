@@ -29,12 +29,6 @@ type fakeServer struct {
 	// invoices is keyed by customer key, mirroring how ListInvoices is
 	// always called.
 	invoices map[string][]om.Invoice
-	// stripeAppData is keyed by customer key.
-	stripeAppData map[string]om.StripeCustomerAppData
-	// billingProfiles is keyed by profile id.
-	billingProfiles map[string]om.BillingProfile
-	// billingProfileOverrides is keyed by customer key.
-	billingProfileOverrides map[string]om.BillingProfileCustomerOverrideCreate
 	// features is keyed by feature KEY; featureByID maps id -> key so the
 	// /features/{idOrKey} routes resolve either identifier, mirroring
 	// OpenMeter's idOrKey path parameter. Keeping list iterables keyed by
@@ -52,29 +46,10 @@ type fakeServer struct {
 	featureCreates int
 	// subscriptions is keyed by subscription id (see serveSubscriptions).
 	subscriptions map[string]om.Subscription
-	// refuseCreates makes creating a subscription on a plan key fail with a
-	// 400: once per entry, scheduled (timed later) creates only when the
-	// value is "scheduled", any create when it's "any".
-	refuseCreates map[string][]string
-	// refuseChanges makes changing a subscription onto a plan key fail with
-	// a 400, that many times.
-	refuseChanges map[string]int
 	// subscriptionSeq generates subscription ids and orders creation.
 	subscriptionSeq int
-	// subscriptionWrites counts every subscription mutation; v3Changes
-	// counts the changes made through the v3 API.
+	// subscriptionWrites counts every subscription mutation.
 	subscriptionWrites int
-	v3Changes          int
-	// billingPeriods is each subscription's current aligned billing period,
-	// as GET /subscriptions/{id} reports it; unset reports none.
-	billingPeriods map[string]om.Period
-	// changesAt records the custom timing of each plan change, by the id of
-	// the subscription it ended.
-	changesAt map[string]time.Time
-	// subItems is each subscription's current phase items, by subscription
-	// id, for EndFees; feeEdits records the item removals it sent.
-	subItems map[string][]om.SubscriptionItem
-	feeEdits []fakeFeeEdit
 	// pendingLinesInvoiced counts invoice-pending-lines actions;
 	// invoicesDeleted records deleted invoice ids in order.
 	pendingLinesInvoiced int
@@ -86,9 +61,6 @@ type fakeServer struct {
 	// clock, when set, is the time subscriptions start and end at instead
 	// of now.
 	clock time.Time
-	// billingNotReady makes subscription creates fail the way OpenMeter does
-	// for a customer without Stripe app data.
-	billingNotReady bool
 
 	// statusOverride, when non-zero, short-circuits every request with that
 	// status code. Tests use it to inject wire-level failures (429s, 5xxs)
@@ -103,14 +75,10 @@ type fakeServer struct {
 
 	// Write counters. Every Ensure* is supposed to converge: once the remote
 	// state matches, re-running it must issue NO further writes. Nothing
-	// enforced that before, which let two separate never-converging drift
-	// checks ship (see TestEnsureBillingProfile_ConvergesWhenServerNormalizes
-	// AlignmentD and TestEnsureCustomer_ConvergesAfterClearingEmail), each
-	// silently issuing a PUT on every single reconcile forever.
-	customerUpdates       int
-	billingProfileUpdates int
-	stripeAppDataWrites   int
-	stripeAppDataDeletes  []string
+	// enforced that before, which let a never-converging drift check ship
+	// (see TestEnsureCustomer_ConvergesAfterClearingEmail), silently issuing
+	// a PUT on every single reconcile forever.
+	customerUpdates int
 
 	// ingestedEvents accumulates every CloudEvent ever POSTed to the
 	// ingest route, in submission order, across all calls.
@@ -128,16 +96,6 @@ type fakeServer struct {
 	// clockTicks backs tick() (customer_test.go): a strictly increasing
 	// fake clock for customers' CreatedAt/UpdatedAt.
 	clockTicks int
-	// stripeAppNotConfigured makes the Stripe app-data routes answer the
-	// way OpenMeter does when the customer's billing profile has no Stripe
-	// app (see serveStripeAppData).
-	stripeAppNotConfigured bool
-	// deletedCustomers are soft-deleted customers: invisible to the
-	// key-based routes, listed only with includeDeleted (see
-	// serveCustomerList in billingprofile_test.go).
-	deletedCustomers []om.Customer
-	// billingProfileSeq orders billing profile creation (createdAt).
-	billingProfileSeq int
 	// pendingLines describes, per customer id, what invoicing the
 	// customer's gathering invoice would bill (see serveInvoices).
 	pendingLines map[string]fakePendingLines
@@ -150,11 +108,6 @@ type fakeServer struct {
 	// invoiceListExpands records the expand parameter of each invoice list
 	// request, in order.
 	invoiceListExpands [][]string
-	// billingProfileListCalls counts billing profile list requests;
-	// billingProfileListHook, when set, runs before each one is answered
-	// (tests use it to mutate profiles mid-walk).
-	billingProfileListCalls int
-	billingProfileListHook  func(f *fakeServer, page int)
 	// pendingLinesStatus, when non-zero, fails the invoice-pending-lines
 	// action with that status.
 	pendingLinesStatus int
@@ -163,23 +116,17 @@ type fakeServer struct {
 	deleteInvoiceAsync bool
 }
 
-func newTestClient(t *testing.T) (Client, *fakeServer) {
+func newTestClient(t *testing.T) (*client, *fakeServer) {
 	t.Helper()
 	f := &fakeServer{
-		meters:                  map[string]om.Meter{},
-		customers:               map[string]om.Customer{},
-		invoices:                map[string][]om.Invoice{},
-		stripeAppData:           map[string]om.StripeCustomerAppData{},
-		billingProfiles:         map[string]om.BillingProfile{},
-		billingProfileOverrides: map[string]om.BillingProfileCustomerOverrideCreate{},
-		features:                map[string]om.Feature{},
-		featureByID:             map[string]string{},
-		plans:                   map[string]omv3.BillingPlan{},
-		subscriptions:           map[string]om.Subscription{},
-		billingPeriods:          map[string]om.Period{},
-		changesAt:               map[string]time.Time{},
-		subItems:                map[string][]om.SubscriptionItem{},
-		pendingLines:            map[string]fakePendingLines{},
+		meters:        map[string]om.Meter{},
+		customers:     map[string]om.Customer{},
+		invoices:      map[string][]om.Invoice{},
+		features:      map[string]om.Feature{},
+		featureByID:   map[string]string{},
+		plans:         map[string]omv3.BillingPlan{},
+		subscriptions: map[string]om.Subscription{},
+		pendingLines:  map[string]fakePendingLines{},
 	}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -188,7 +135,7 @@ func newTestClient(t *testing.T) (Client, *fakeServer) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	return c, f
+	return c.(*client), f
 }
 
 // ServeHTTP dispatches to each resource's own handler in turn; the first one
@@ -201,27 +148,17 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.serveMeters(w, r) {
 		return
 	}
-	// serveStripeAppData must be checked before serveCustomers: its route
-	// (/api/v1/customers/{key}/apps) shares the /api/v1/customers prefix
-	// serveCustomers matches on, so the more specific route goes first.
-	if f.serveStripeAppData(w, r) {
-		return
-	}
-	// Same reason: /api/v1/customers/{key}/subscriptions.
+	// serveSubscriptions must be checked before serveCustomers: its route
+	// (/api/v1/customers/{key}/subscriptions) shares the /api/v1/customers
+	// prefix serveCustomers matches on, so the more specific route goes
+	// first.
 	if f.serveSubscriptions(w, r) {
-		return
-	}
-	// Same reason: the bare /api/v1/customers list route.
-	if f.serveCustomerList(w, r) {
 		return
 	}
 	if f.serveCustomers(w, r) {
 		return
 	}
 	if f.serveInvoices(w, r) {
-		return
-	}
-	if f.serveBillingProfiles(w, r) {
 		return
 	}
 	if f.serveFeatures(w, r) {

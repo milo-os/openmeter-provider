@@ -73,9 +73,6 @@ func TestClassify_ProblemInstanceIsDropped(t *testing.T) {
 	if strings.Contains(first.Error(), "urn:request") {
 		t.Errorf("error still carries the request instance: %v", first)
 	}
-	if !errors.Is(first, ErrCustomerBillingNotReady) {
-		t.Errorf("err = %v, want ErrCustomerBillingNotReady", first)
-	}
 	// The detail text is kept verbatim, unescaped, for substring matching.
 	if !strings.Contains(first.Error(), "customer has no data for stripe app <x> & co") {
 		t.Errorf("detail altered: %v", first)

@@ -7,13 +7,22 @@ import (
 	"strings"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
-
-	"go.miloapis.com/openmeter-provider/internal/controller"
 )
 
 // amberfloInvoiceKeyAnnotation marks an Invoice made by amberflo-provider,
 // the invoicing provider before this one.
 const amberfloInvoiceKeyAnnotation = "amberflo.billing.miloapis.com/invoiceKey"
+
+// Annotations this provider wrote on the Invoices it projected while
+// OpenMeter invoiced accounts.
+const (
+	// invoiceKeyAnnotation is the id of the OpenMeter invoice an Invoice was
+	// projected from.
+	invoiceKeyAnnotation = "openmeter.miloapis.com/invoiceId"
+	// stripeInvoiceKeyAnnotation is the id of the Stripe invoice an Invoice
+	// is for: the one OpenMeter issued, or one staff created in Stripe.
+	stripeInvoiceKeyAnnotation = "openmeter.miloapis.com/stripeInvoiceId"
+)
 
 // month is the end of the name this provider once gave an Invoice: the
 // account's name and the month, with nothing after it.
@@ -33,7 +42,7 @@ func leftover(inv *billingv1alpha1.Invoice) bool {
 	if _, ok := inv.Annotations[amberfloInvoiceKeyAnnotation]; ok {
 		return true
 	}
-	if _, ok := inv.Annotations[controller.InvoiceKeyAnnotation]; !ok {
+	if _, ok := inv.Annotations[invoiceKeyAnnotation]; !ok {
 		return false
 	}
 	rest, ok := strings.CutPrefix(inv.Name, inv.Spec.BillingAccountRef.Name)

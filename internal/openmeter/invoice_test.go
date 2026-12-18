@@ -345,41 +345,6 @@ func TestListInvoices_RequiresKey(t *testing.T) {
 	if _, err := c.ListInvoices(context.Background(), ""); !IsPermanent(err) {
 		t.Errorf("expected a PermanentError for an empty key, got %T: %v", err, err)
 	}
-	if _, err := c.ListInvoicesIncludingDeleted(context.Background(), ""); !IsPermanent(err) {
-		t.Errorf("expected a PermanentError for an empty key, got %T: %v", err, err)
-	}
-}
-
-func TestListInvoicesIncludingDeleted(t *testing.T) {
-	c, f := newTestClient(t)
-	deleted := invoiceFor("cust", "inv-deleted", InvoiceStatusDeleted, "0")
-	at := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC)
-	deleted.DeletedAt = &at
-	f.invoices["cust"] = []om.Invoice{deleted, invoiceFor("cust", "inv-live", om.InvoiceStatusIssued, "5")}
-
-	live, err := c.ListInvoices(context.Background(), "cust")
-	if err != nil {
-		t.Fatalf("ListInvoices: %v", err)
-	}
-	if ids := invoiceIDs(live); len(ids) != 1 || ids[0] != "inv-live" {
-		t.Errorf("ListInvoices = %v, want only the live invoice", ids)
-	}
-	all, err := c.ListInvoicesIncludingDeleted(context.Background(), "cust")
-	if err != nil {
-		t.Fatalf("ListInvoicesIncludingDeleted: %v", err)
-	}
-	if ids := invoiceIDs(all); len(ids) != 2 {
-		t.Errorf("ListInvoicesIncludingDeleted = %v, want both invoices", ids)
-	}
-	// The projection works out billing periods from lines, so only the
-	// listing it uses asks for them.
-	if n := len(f.invoiceListExpands); n != 2 || len(f.invoiceListExpands[0]) != 0 ||
-		len(f.invoiceListExpands[1]) != 1 || f.invoiceListExpands[1][0] != "lines" {
-		t.Errorf("invoice list expands = %v, want none then [lines]", f.invoiceListExpands)
-	}
-	if !IsInvoiceDeleted(deleted) || IsInvoiceDeleted(live[0]) {
-		t.Error("IsInvoiceDeleted misclassified an invoice")
-	}
 }
 
 func invoiceIDs(invs []om.Invoice) []string {

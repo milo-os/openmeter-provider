@@ -39,40 +39,12 @@ var (
 type fakeOpenMeter struct {
 	openmeter.Client
 
-	customers       map[string]string
-	query           func(q openmeter.MeterQuery) ([]openmeter.MeterQueryRow, error)
-	subscriptions   map[string][]fakeSubscription
-	subscriptionErr error
+	customers map[string]string
+	query     func(q openmeter.MeterQuery) ([]openmeter.MeterQueryRow, error)
 
-	mu                sync.Mutex
-	queries           []openmeter.MeterQuery
-	customerCalls     int
-	subscriptionCalls int
-}
-
-func (f *fakeOpenMeter) ListSubscriptions(_ context.Context, key openmeter.CustomerKey) ([]om.Subscription, error) {
-	f.mu.Lock()
-	f.subscriptionCalls++
-	f.mu.Unlock()
-	if f.subscriptionErr != nil {
-		return nil, f.subscriptionErr
-	}
-	var out []om.Subscription
-	for _, s := range f.subscriptions[string(key)] {
-		out = append(out, s.sub)
-	}
-	return out, nil
-}
-
-func (f *fakeOpenMeter) PlanUsageRateCards(_ context.Context, planID string) ([]openmeter.UsageRateCard, error) {
-	for _, subs := range f.subscriptions {
-		for _, s := range subs {
-			if s.sub.Plan != nil && s.sub.Plan.Id == planID {
-				return s.cards, nil
-			}
-		}
-	}
-	return nil, fmt.Errorf("plan %s not found", planID)
+	mu            sync.Mutex
+	queries       []openmeter.MeterQuery
+	customerCalls int
 }
 
 func (f *fakeOpenMeter) GetCustomer(_ context.Context, key openmeter.CustomerKey) (om.Customer, error) {
@@ -140,6 +112,12 @@ func meterDefinition(name string, agg billingv1alpha1.MeterAggregation, phase bi
 // has a dimension whose OpenMeter group-by key differs from its name.
 func world(t *testing.T) client.Reader {
 	t.Helper()
+	return worldWith(t)
+}
+
+// worldWith is world with objs in it too.
+func worldWith(t *testing.T, objs ...client.Object) client.Reader {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := billingv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -155,7 +133,7 @@ func world(t *testing.T) client.Reader {
 		t.Fatal(err)
 	}
 
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{
 		account("organization-acme", "acme-main"),
 		account("organization-acme", "acme-eu"),
 		account("organization-globex", "globex-main"),
@@ -169,7 +147,7 @@ func world(t *testing.T) client.Reader {
 		meterDefinition("old-meter", billingv1alpha1.MeterAggregationSum, billingv1alpha1.PhaseDeprecated),
 		meterDefinition("draft-meter", billingv1alpha1.MeterAggregationSum, billingv1alpha1.PhaseDraft),
 		meterDefinition("retired-meter", billingv1alpha1.MeterAggregationSum, billingv1alpha1.PhaseRetired),
-	).Build()
+	}, objs...)...).Build()
 }
 
 // everyCustomer gives every account in world an OpenMeter customer.

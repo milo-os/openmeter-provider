@@ -250,7 +250,7 @@ tests:
   - name: Reconcile failing alert fires when an object keeps failing at the backoff cap
     interval: 1m
     input_series:
-      - series: 'controller_runtime_reconcile_errors_total{namespace="openmeter-system",controller="offer"}'
+      - series: 'controller_runtime_reconcile_errors_total{namespace="openmeter-system",controller="offer-release"}'
         values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 6 6 6 6 6'
       - series: 'controller_runtime_reconcile_errors_total{namespace="openmeter-system",controller="meterdefinition"}'
         values: '0+0x90'
@@ -261,12 +261,12 @@ tests:
       - expr: ALERTS{alertname="OpenMeterProviderReconcileFailing",alertstate="firing"}
         eval_time: 40m
         exp_samples:
-          - labels: 'ALERTS{alertname="OpenMeterProviderReconcileFailing",alertstate="firing",controller="offer",namespace="openmeter-system",service="billing",severity="warning",team="billing"}'
+          - labels: 'ALERTS{alertname="OpenMeterProviderReconcileFailing",alertstate="firing",controller="offer-release",namespace="openmeter-system",service="billing",severity="warning",team="billing"}'
             value: 1
       - expr: ALERTS{alertname="OpenMeterProviderReconcileFailing",alertstate="firing"}
         eval_time: 85m
         exp_samples:
-          - labels: 'ALERTS{alertname="OpenMeterProviderReconcileFailing",alertstate="firing",controller="offer",namespace="openmeter-system",service="billing",severity="warning",team="billing"}'
+          - labels: 'ALERTS{alertname="OpenMeterProviderReconcileFailing",alertstate="firing",controller="offer-release",namespace="openmeter-system",service="billing",severity="warning",team="billing"}'
             value: 1
 
   - name: Reconcile failing alert stays quiet for a one-off failure that recovers on retry
@@ -319,58 +319,7 @@ tests:
         exp_samples: []
 
   # ---------------------------------------------------------------------------
-  # Group 4: CronJobs and Jobs
-  # ---------------------------------------------------------------------------
-  - name: OpenMeter CronJob failed alert fires when the latest run has not succeeded for 30m
-    interval: 1m
-    input_series:
-      - series: 'kube_cronjob_status_last_schedule_time{namespace="openmeter-system",cronjob="openmeter-billing-advance-invoices"}'
-        values: '1000+0x40'
-      - series: 'kube_cronjob_status_last_successful_time{namespace="openmeter-system",cronjob="openmeter-billing-advance-invoices"}'
-        values: '900+0x40'
-    promql_expr_test:
-      - expr: ALERTS{alertname="OpenMeterCronJobFailed",alertstate="firing"}
-        eval_time: 29m
-        exp_samples: []
-      - expr: ALERTS{alertname="OpenMeterCronJobFailed",alertstate="firing"}
-        eval_time: 30m
-        exp_samples:
-          - labels: 'ALERTS{alertname="OpenMeterCronJobFailed",alertstate="firing",cronjob="openmeter-billing-advance-invoices",namespace="openmeter-system",service="billing",severity="warning",team="billing"}'
-            value: 1
-
-  - name: OpenMeter CronJob failed alert clears once a later run succeeds
-    interval: 1m
-    input_series:
-      # An earlier run failed (its Job is still in history) but the latest
-      # scheduled run succeeded.
-      - series: 'kube_job_status_failed{namespace="openmeter-system",job_name="openmeter-billing-advance-invoices-2893847"}'
-        values: '1+0x40'
-      - series: 'kube_cronjob_status_last_schedule_time{namespace="openmeter-system",cronjob="openmeter-billing-advance-invoices"}'
-        values: '1000+0x40'
-      - series: 'kube_cronjob_status_last_successful_time{namespace="openmeter-system",cronjob="openmeter-billing-advance-invoices"}'
-        values: '1010+0x40'
-    promql_expr_test:
-      - expr: ALERTS{alertname="OpenMeterCronJobFailed",alertstate="firing"}
-        eval_time: 40m
-        exp_samples: []
-
-  - name: OpenMeter CronJob stale alert fires when the last success is over 2h old for 15m
-    interval: 1m
-    input_series:
-      - series: 'kube_cronjob_status_last_successful_time{namespace="openmeter-system",cronjob="openmeter-subscription-sync"}'
-        values: '0+0x180'
-    promql_expr_test:
-      - expr: ALERTS{alertname="OpenMeterCronJobStale",alertstate="firing"}
-        eval_time: 2h15m
-        exp_samples: []
-      - expr: ALERTS{alertname="OpenMeterCronJobStale",alertstate="firing"}
-        eval_time: 2h20m
-        exp_samples:
-          - labels: 'ALERTS{alertname="OpenMeterCronJobStale",alertstate="firing",cronjob="openmeter-subscription-sync",namespace="openmeter-system",service="billing",severity="critical",team="billing"}'
-            value: 1
-
-  # ---------------------------------------------------------------------------
-  # Group 5: CNPG Postgres WAL archiver and backups
+  # Group 4: CNPG Postgres WAL archiver and backups
   # ---------------------------------------------------------------------------
   - name: CNPG WAL archiving failing fires after 15m
     interval: 1m
@@ -488,7 +437,7 @@ tests:
             value: 1
 
   # ---------------------------------------------------------------------------
-  # Group 6: Usage API server (UsageQuery)
+  # Group 5: Usage API server (UsageQuery)
   # ---------------------------------------------------------------------------
   - name: UsageQuery 5xx above 5% fires after 10m
     interval: 1m

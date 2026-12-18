@@ -29,76 +29,8 @@ import (
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
 
-// partialFailureOpenMeterClient lets the customer cleanup succeed while the
-// billing-profile cleanup keeps failing — the exact split observed in
-// production when the profile delete was wedged.
-type partialFailureOpenMeterClient struct {
-	openmeter.Client // panics on any unimplemented method if called
-
-	deleteCustomerCalls int
-}
-
-func (f *partialFailureOpenMeterClient) GetCustomer(_ context.Context, key openmeter.CustomerKey) (om.Customer, error) {
-	return om.Customer{Id: "id-" + string(key)}, nil
-}
-
-func (f *partialFailureOpenMeterClient) PrepareInvoicesForCustomerDeletion(_ context.Context, _ openmeter.CustomerID) error {
-	return nil
-}
-
-func (f *partialFailureOpenMeterClient) CancelSubscriptions(_ context.Context, _ openmeter.CustomerKey) error {
-	return nil
-}
-
-func (f *partialFailureOpenMeterClient) ListSubscriptions(_ context.Context, _ openmeter.CustomerKey) ([]om.Subscription, error) {
-	return nil, nil
-}
-
-func (f *partialFailureOpenMeterClient) ReleaseCustomerSubjects(_ context.Context, _ openmeter.CustomerKey) error {
-	return nil
-}
-
-func (f *partialFailureOpenMeterClient) DeleteCustomer(_ context.Context, _ openmeter.CustomerKey) error {
-	f.deleteCustomerCalls++
-	return nil
-}
-
-func (f *partialFailureOpenMeterClient) DeleteBillingProfileCustomerOverride(_ context.Context, _ openmeter.CustomerID) error {
-	return nil
-}
-
-func (f *partialFailureOpenMeterClient) DeleteBillingProfile(_ context.Context, _ string) error {
-	return errors.New("profile is referenced by customer overrides")
-}
-
-func (f *partialFailureOpenMeterClient) CustomerIDsByKey(_ context.Context, key openmeter.CustomerKey) ([]openmeter.CustomerID, error) {
-	return accountCustomerIDs(key), nil
-}
-
-func (f *partialFailureOpenMeterClient) GetBillingProfile(_ context.Context, id string) (om.BillingProfile, error) {
-	return accountProfile(id), nil
-}
-
-func (f *partialFailureOpenMeterClient) FindBillingProfilesByAccountKey(_ context.Context, _ openmeter.CustomerKey) ([]om.BillingProfile, error) {
-	return []om.BillingProfile{accountProfile("profile-123")}, nil
-}
-
-// accountCustomerIDs and accountProfile answer the billing-profile
-// finalizer's ownership lookups for the "uid-1" account used below.
-func accountCustomerIDs(key openmeter.CustomerKey) []openmeter.CustomerID {
-	if key != "uid-1" {
-		return nil
-	}
-	return []openmeter.CustomerID{"01M23AAAXB1MDSQTY0WWY9P0G8"}
-}
-
-func accountProfile(id string) om.BillingProfile {
-	return om.BillingProfile{Id: id, Metadata: &om.Metadata{"billingAccountKey": "uid-1"}}
-}
-
 // TestReconcile_PersistsSucceededFinalizerWhenSiblingFails is the regression
-// test for a bug review found and the production logs had been showing all
-// along: "OpenMeter customer deleted" repeating for the same account, pass
+// test for "OpenMeter customer deleted" repeating for the same account, pass
 // after pass.
 //
 // Finalizers.Finalize runs EVERY registered finalizer and can return both
@@ -107,70 +39,25 @@ func accountProfile(id string) om.BillingProfile {
 // re-run on every retry until B finally succeeded — re-issuing remote calls
 // and re-emitting Deleted events indefinitely.
 func TestReconcile_PersistsSucceededFinalizerWhenSiblingFails(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := billingv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("AddToScheme: %v", err)
-	}
+	omc := &teardownOpenMeterClient{}
+	h := newDeletingAccountHarness(t, omc, nil, &stubFinalizer{err: errors.New("sibling cleanup failed")})
 
-	now := metav1.Now()
-	account := &billingv1alpha1.BillingAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "acme-account",
-			Namespace:         "org-a",
-			UID:               types.UID("uid-1"),
-			DeletionTimestamp: &now,
-			Finalizers:        []string{CustomerLinkFinalizer, BillingProfileFinalizer},
-			Annotations: map[string]string{
-				BillingProfileIDAnnotation:    "profile-123",
-				OpenMeterCustomerIDAnnotation: "01M23AAAXB1MDSQTY0WWY9P0G8",
-			},
-		},
-		Spec: billingv1alpha1.BillingAccountSpec{CurrencyCode: "USD"},
+	_, finalizers, err := h.reconcile(t)
+	if err == nil {
+		t.Fatal("Reconcile: expected the failing sibling finalizer to surface an error")
 	}
-
-	k8s := fake.NewClientBuilder().WithScheme(scheme).WithObjects(account).Build()
-	omc := &partialFailureOpenMeterClient{}
-
-	r := &BillingAccountReconciler{Client: k8s, OpenMeterClient: omc, Stripe: &fakeStripe{}}
-	r.Finalizers = finalizer.NewFinalizers()
-	if err := r.Finalizers.Register(CustomerLinkFinalizer, &customerLinkFinalizer{OpenMeterClient: omc}); err != nil {
-		t.Fatalf("register customer finalizer: %v", err)
-	}
-	if err := r.Finalizers.Register(BillingProfileFinalizer, &billingProfileFinalizer{OpenMeterClient: omc}); err != nil {
-		t.Fatalf("register billing profile finalizer: %v", err)
-	}
-
-	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "acme-account", Namespace: "org-a"}}
-
-	// The customer cleanup succeeds and the profile cleanup fails. The
-	// billing-profile finalizer waits (quietly) while the customer-link
-	// finalizer is still present, and pkg/finalizer runs them in random
-	// order, so the failure surfaces on the first or the second pass.
-	surfaced := false
-	for pass := 1; pass <= 2 && !surfaced; pass++ {
-		_, err := r.Reconcile(context.Background(), req)
-		surfaced = err != nil
-	}
-	if !surfaced {
-		t.Fatal("Reconcile: expected the wedged billing-profile finalizer to surface an error")
-	}
-
-	var afterFirst billingv1alpha1.BillingAccount
-	if err := k8s.Get(context.Background(), req.NamespacedName, &afterFirst); err != nil {
-		t.Fatalf("get after first reconcile: %v", err)
-	}
-	if slices.Contains(afterFirst.Finalizers, CustomerLinkFinalizer) {
+	if slices.Contains(finalizers, CustomerLinkFinalizer) {
 		t.Errorf("finalizers = %v, want %q dropped — its cleanup succeeded, so the removal must be persisted even though a sibling failed",
-			afterFirst.Finalizers, CustomerLinkFinalizer)
+			finalizers, CustomerLinkFinalizer)
 	}
-	if !slices.Contains(afterFirst.Finalizers, BillingProfileFinalizer) {
-		t.Errorf("finalizers = %v, want %q retained so its cleanup is retried", afterFirst.Finalizers, BillingProfileFinalizer)
+	if !slices.Contains(finalizers, stubFinalizerName) {
+		t.Errorf("finalizers = %v, want %q retained so its cleanup is retried", finalizers, stubFinalizerName)
 	}
 
 	// Second pass: the already-completed customer cleanup must NOT run again.
 	callsAfterFirst := omc.deleteCustomerCalls
-	if _, err := r.Reconcile(context.Background(), req); err == nil {
-		t.Fatal("Reconcile: expected the billing-profile finalizer to still be failing")
+	if _, _, err := h.reconcile(t); err == nil {
+		t.Fatal("Reconcile: expected the sibling finalizer to still be failing")
 	}
 	if omc.deleteCustomerCalls != callsAfterFirst {
 		t.Errorf("DeleteCustomer called %d times by the second pass (was %d) — a finalizer that already succeeded is being re-run every retry",
@@ -179,100 +66,15 @@ func TestReconcile_PersistsSucceededFinalizerWhenSiblingFails(t *testing.T) {
 }
 
 // TestReconcile_RemovesAllFinalizersWhenCleanupSucceeds is the happy path:
-// with nothing failing, both finalizers come off and the object is released.
+// with nothing failing, the finalizer comes off and the object is released.
 func TestReconcile_RemovesAllFinalizersWhenCleanupSucceeds(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := billingv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("AddToScheme: %v", err)
+	_, finalizers, err := reconcileDeletingAccount(t, &teardownOpenMeterClient{})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
 	}
-
-	now := metav1.Now()
-	account := &billingv1alpha1.BillingAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "acme-account",
-			Namespace:         "org-a",
-			UID:               types.UID("uid-1"),
-			DeletionTimestamp: &now,
-			Finalizers:        []string{CustomerLinkFinalizer, BillingProfileFinalizer},
-			Annotations: map[string]string{
-				BillingProfileIDAnnotation:    "profile-123",
-				OpenMeterCustomerIDAnnotation: "01M23AAAXB1MDSQTY0WWY9P0G8",
-			},
-		},
+	if len(finalizers) > 0 {
+		t.Errorf("finalizers = %v, want all removed", finalizers)
 	}
-	k8s := fake.NewClientBuilder().WithScheme(scheme).WithObjects(account).Build()
-	omc := &allSucceedOpenMeterClient{}
-
-	r := &BillingAccountReconciler{Client: k8s, OpenMeterClient: omc, Stripe: &fakeStripe{}}
-	r.Finalizers = finalizer.NewFinalizers()
-	_ = r.Finalizers.Register(CustomerLinkFinalizer, &customerLinkFinalizer{OpenMeterClient: omc})
-	_ = r.Finalizers.Register(BillingProfileFinalizer, &billingProfileFinalizer{OpenMeterClient: omc})
-
-	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "acme-account", Namespace: "org-a"}}
-	// The billing-profile finalizer waits for the customer-link finalizer
-	// (pkg/finalizer runs them in random order), so a second pass may be
-	// needed; a waiting pass is not a failure.
-	for pass := 1; pass <= 2; pass++ {
-		if _, err := r.Reconcile(context.Background(), req); err != nil {
-			t.Fatalf("Reconcile pass %d: %v (a waiting finalizer must requeue quietly)", pass, err)
-		}
-		var cur billingv1alpha1.BillingAccount
-		if err := k8s.Get(context.Background(), req.NamespacedName, &cur); apierrors.IsNotFound(err) || len(cur.Finalizers) == 0 {
-			break
-		}
-	}
-
-	// Once the last finalizer is dropped the API server completes the
-	// deletion, so NotFound is the expected terminal state. If the object
-	// does still exist, it must at least carry no finalizers.
-	var after billingv1alpha1.BillingAccount
-	switch err := k8s.Get(context.Background(), req.NamespacedName, &after); {
-	case apierrors.IsNotFound(err):
-		// Fully deleted — nothing left to assert.
-	case err != nil:
-		t.Fatalf("get after reconcile: %v", err)
-	case len(after.Finalizers) > 0:
-		t.Errorf("finalizers = %v, want all removed", after.Finalizers)
-	}
-}
-
-type allSucceedOpenMeterClient struct {
-	openmeter.Client
-}
-
-func (f *allSucceedOpenMeterClient) GetCustomer(_ context.Context, key openmeter.CustomerKey) (om.Customer, error) {
-	return om.Customer{Id: "id-" + string(key)}, nil
-}
-func (f *allSucceedOpenMeterClient) PrepareInvoicesForCustomerDeletion(_ context.Context, _ openmeter.CustomerID) error {
-	return nil
-}
-func (f *allSucceedOpenMeterClient) CancelSubscriptions(_ context.Context, _ openmeter.CustomerKey) error {
-	return nil
-}
-func (f *allSucceedOpenMeterClient) ListSubscriptions(_ context.Context, _ openmeter.CustomerKey) ([]om.Subscription, error) {
-	return nil, nil
-}
-func (f *allSucceedOpenMeterClient) ReleaseCustomerSubjects(_ context.Context, _ openmeter.CustomerKey) error {
-	return nil
-}
-
-func (f *allSucceedOpenMeterClient) DeleteCustomer(_ context.Context, _ openmeter.CustomerKey) error {
-	return nil
-}
-func (f *allSucceedOpenMeterClient) DeleteBillingProfileCustomerOverride(_ context.Context, _ openmeter.CustomerID) error {
-	return nil
-}
-func (f *allSucceedOpenMeterClient) DeleteBillingProfile(_ context.Context, _ string) error {
-	return nil
-}
-func (f *allSucceedOpenMeterClient) CustomerIDsByKey(_ context.Context, key openmeter.CustomerKey) ([]openmeter.CustomerID, error) {
-	return accountCustomerIDs(key), nil
-}
-func (f *allSucceedOpenMeterClient) GetBillingProfile(_ context.Context, id string) (om.BillingProfile, error) {
-	return accountProfile(id), nil
-}
-func (f *allSucceedOpenMeterClient) FindBillingProfilesByAccountKey(_ context.Context, _ openmeter.CustomerKey) ([]om.BillingProfile, error) {
-	return []om.BillingProfile{accountProfile("profile-123")}, nil
 }
 
 // teardownOpenMeterClient drives the customer-link finalizer's teardown
@@ -290,7 +92,6 @@ type teardownOpenMeterClient struct {
 	prepareErr error
 	releaseErr error
 	deleteErr  error
-	unlinkErr  error
 
 	calls               []string
 	deleteCustomerCalls int
@@ -336,11 +137,6 @@ func (f *teardownOpenMeterClient) DeleteCustomer(_ context.Context, _ openmeter.
 	f.calls = append(f.calls, "DeleteCustomer")
 	f.deleteCustomerCalls++
 	return f.deleteErr
-}
-
-func (f *teardownOpenMeterClient) DeleteCustomerStripeAppData(_ context.Context, _ openmeter.CustomerKey) error {
-	f.calls = append(f.calls, "DeleteCustomerStripeAppData")
-	return f.unlinkErr
 }
 
 func (f *teardownOpenMeterClient) called(method string) bool {
@@ -390,7 +186,7 @@ func newDeletingAccountHarness(t *testing.T, omc openmeter.Client, annotations m
 	}
 	k8s := fake.NewClientBuilder().WithScheme(scheme).WithObjects(account).Build()
 	recorder := record.NewFakeRecorder(100)
-	r := &BillingAccountReconciler{Client: k8s, OpenMeterClient: omc, Recorder: recorder, Stripe: &fakeStripe{}}
+	r := &BillingAccountReconciler{Client: k8s, OpenMeterClient: omc, Recorder: recorder}
 	r.Finalizers = finalizer.NewFinalizers()
 	if err := r.Finalizers.Register(CustomerLinkFinalizer, &customerLinkFinalizer{OpenMeterClient: omc, Recorder: recorder}); err != nil {
 		t.Fatalf("register: %v", err)
@@ -618,15 +414,12 @@ func TestCustomerLinkFinalizer_PreparationFailureIsAnError(t *testing.T) {
 // TestCustomerLinkFinalizer_ForceDelete: the escape hatch releases the
 // finalizer even when the teardown is wedged, after a best-effort
 // subscription cancel (the annotation is customer-writable, so it must never
-// leave a subscription billing a deleted account) and a best-effort Stripe
-// unlink (the customer left behind would otherwise keep its Stripe customer
-// from being linked to a new account), and says so. Neither failing blocks
-// the release.
+// leave a subscription running for a deleted account), and says so. The
+// cancel failing doesn't block the release.
 func TestCustomerLinkFinalizer_ForceDelete(t *testing.T) {
 	omc := &teardownOpenMeterClient{
 		getCustomerErr: &openmeter.PermanentError{Err: errors.New("wedged"), StatusCode: 400},
 		cancelErr:      &openmeter.TransientError{Err: errors.New("unavailable")},
-		unlinkErr:      &openmeter.TransientError{Err: errors.New("unavailable")},
 	}
 	h := newDeletingAccountHarness(t, omc, map[string]string{ForceDeleteAnnotation: "true"}, nil)
 
@@ -634,8 +427,8 @@ func TestCustomerLinkFinalizer_ForceDelete(t *testing.T) {
 	if err != nil || len(finalizers) != 0 {
 		t.Fatalf("err = %v, finalizers = %v; want released", err, finalizers)
 	}
-	if want := []string{"CancelSubscriptions", "DeleteCustomerStripeAppData"}; !slices.Equal(omc.calls, want) {
-		t.Errorf("OpenMeter calls = %v, want %v (cancel and Stripe unlink attempted, nothing else)", omc.calls, want)
+	if want := []string{"CancelSubscriptions"}; !slices.Equal(omc.calls, want) {
+		t.Errorf("OpenMeter calls = %v, want %v (cancel attempted, nothing else)", omc.calls, want)
 	}
 	if n := countEvents(h.events(), EventReasonForceDeleted); n != 1 {
 		t.Errorf("%d ForceDeleted events, want 1", n)
@@ -659,13 +452,13 @@ func TestCustomerLinkFinalizer_ForceDeleteRequiresTrue(t *testing.T) {
 // swallowed the sibling's error.
 func TestReconcile_WaitingDoesNotMaskSiblingFailure(t *testing.T) {
 	omc := &teardownOpenMeterClient{prepareErr: outstandingErr("inv-1")}
-	h := newDeletingAccountHarness(t, omc, nil, &stubFinalizer{err: errors.New("profile delete failed")})
+	h := newDeletingAccountHarness(t, omc, nil, &stubFinalizer{err: errors.New("sibling cleanup failed")})
 
 	_, _, err := h.reconcile(t)
 	if err == nil {
 		t.Fatal("Reconcile error = nil, want the sibling finalizer's failure")
 	}
-	if !strings.Contains(err.Error(), "profile delete failed") {
+	if !strings.Contains(err.Error(), "sibling cleanup failed") {
 		t.Errorf("err = %v, want it to carry the sibling's failure", err)
 	}
 }

@@ -29,7 +29,8 @@ import (
 
 // REST is the RESTStorage for UsageQuery.
 type REST struct {
-	// milo reads BillingAccounts, MeterDefinitions and Projects from Milo.
+	// milo reads BillingAccounts, BillingEntitlements, MeterDefinitions,
+	// Offers and Projects from Milo.
 	milo      client.Reader
 	openMeter openmeter.Client
 	customers *customerResolver
@@ -50,8 +51,8 @@ var (
 // reader: every query lists billing accounts and meter definitions.
 func NewREST(milo client.Reader, openMeter openmeter.Client) *REST {
 	return &REST{
-		milo:      milo,
-		openMeter: openMeter,
+		milo:            milo,
+		openMeter:       openMeter,
 		customers:       newCustomerResolver(openMeter),
 		now:             time.Now,
 		usageSettleTime: DefaultUsageSettleTime,
@@ -152,17 +153,19 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	}
 
 	if query.Spec.IncludeSpend {
+		// A meter that could not be read has no usage to price.
+		skip := make([]bool, len(meters))
+		for i := range meters {
+			skip[i] = meters[i].Error != ""
+		}
 		spend := (&spendCalculator{
+			milo:      r.milo,
 			openMeter: r.openMeter,
 			spec:      &query.Spec,
 			customers: customers,
 			projects:  resolved.projects,
-		}).run(ctx, plans)
+		}).run(ctx, plans, skip)
 		for i := range meters {
-			// A meter that could not be read has no usage to price.
-			if meters[i].Error != "" {
-				continue
-			}
 			meters[i].Spend = spend[i].spend
 			meters[i].SpendError = spend[i].err
 		}
@@ -203,7 +206,11 @@ func (r *REST) createPriced(ctx context.Context, query *usagev1alpha1.UsageQuery
 	if err != nil {
 		return nil, apierrors.NewServiceUnavailable(fmt.Sprintf("looking up OpenMeter customers: %v", err))
 	}
-	p := &pricer{milo: r.milo, openMeter: r.openMeter, spec: &query.Spec}
+	tierStart := query.Spec.StartTime.Time
+	if query.Spec.Pricing.TierStartTime != nil {
+		tierStart = query.Spec.Pricing.TierStartTime.Time
+	}
+	p := &pricer{milo: r.milo, openMeter: r.openMeter, offers: query.Spec.Pricing.Offers, tierStart: tierStart}
 	if len(customers) == 1 {
 		p.customer = customers[0].id
 	}
