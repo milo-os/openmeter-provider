@@ -170,4 +170,4 @@ require (
 
 // go.miloapis.com/stripe-provider is not yet published to the Go module
 // proxy — mirrors the same replace amberflo-provider uses.
-replace go.miloapis.com/stripe-provider => github.com/milo-os/stripe-provider v0.5.1-0.20261218125456-96aa5a81a2cf
+replace go.miloapis.com/stripe-provider => github.com/milo-os/stripe-provider v0.5.1-0.20261218130817-e439cbf44005
