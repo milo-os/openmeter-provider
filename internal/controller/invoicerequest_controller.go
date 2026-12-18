@@ -87,10 +87,6 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonUnsupported, fmt.Sprintf(
 			"%s isn't supported: OpenMeter invoices one-time and recurring charges by itself as soon as they're due", ir.Spec.Mode))
 	}
-	if ir.Spec.ContractDraft != nil {
-		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonUnsupported,
-			"Contract drafts can't be previewed any more")
-	}
 
 	if ir.Status.Phase == "" {
 		ir.Status.Phase = billingv1alpha1.InvoiceRequestPhasePending
