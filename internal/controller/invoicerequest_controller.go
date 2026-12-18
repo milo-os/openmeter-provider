@@ -89,7 +89,7 @@ func (r *InvoiceRequestReconciler) Reconcile(ctx context.Context, req reconcile.
 	}
 	if ir.Spec.ContractDraft != nil {
 		return ctrl.Result{}, r.fail(ctx, &ir, billingv1alpha1.InvoiceRequestReasonUnsupported,
-			"Contract drafts can't be previewed any more; preview a change of offer instead")
+			"Contract drafts can't be previewed any more")
 	}
 
 	if ir.Status.Phase == "" {

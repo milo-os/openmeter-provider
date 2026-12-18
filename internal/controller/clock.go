@@ -5,6 +5,5 @@ package controller
 import "time"
 
 // systemNow is the controllers' clock when a reconciler has no Now of its
-// own: the real time, except in a build for test/timetravel, which runs it
-// ahead with OpenMeter's (clock_timetravel.go).
+// own.
 var systemNow = time.Now

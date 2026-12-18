@@ -321,7 +321,7 @@ func TestInvoiceRequest_RefusesContractDrafts(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := assertCompleted(t, ir, billingv1alpha1.InvoiceRequestPhaseFailed, billingv1alpha1.InvoiceRequestReasonUnsupported)
-		if c.Message != "Contract drafts can't be previewed any more; preview a change of offer instead" {
+		if c.Message != "Contract drafts can't be previewed any more" {
 			t.Errorf("message = %q", c.Message)
 		}
 		if omc.calls != 0 || len(ir.Status.Lines) != 0 {
