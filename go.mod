@@ -14,7 +14,7 @@ require (
 	github.com/prometheus/client_model v0.6.3
 	github.com/shopspring/decimal v1.4.0
 	github.com/spf13/cobra v1.10.2
-	go.miloapis.com/billing v0.19.1-0.20261218025723-49e0afa43567
+	go.miloapis.com/billing v0.19.1-0.20261218085903-24f24102e0e3
 	go.miloapis.com/instrumentation v0.6.0
 	go.miloapis.com/stripe-provider v0.0.0-00010101000000-000000000000
 	go.uber.org/zap v1.28.0
@@ -170,4 +170,4 @@ require (
 
 // go.miloapis.com/stripe-provider is not yet published to the Go module
 // proxy — mirrors the same replace amberflo-provider uses.
-replace go.miloapis.com/stripe-provider => github.com/milo-os/stripe-provider v0.5.1-0.20261217203340-f61a61d7ba51
+replace go.miloapis.com/stripe-provider => github.com/milo-os/stripe-provider v0.5.1-0.20261218052657-6b30f173e117
