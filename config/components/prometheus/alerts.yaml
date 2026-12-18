@@ -233,7 +233,7 @@ spec:
             sum by (namespace, controller) (
               increase(controller_runtime_reconcile_errors_total{
                 namespace="openmeter-system",
-                controller=~"meterdefinition|offer|billingentitlement"
+                controller=~"meterdefinition|offer-release|billingentitlement"
               }[20m])
             ) > 0
           for: 30m
@@ -246,8 +246,8 @@ spec:
             summary: "Controller {{ $labels.controller }} has been failing reconciles for 30 minutes"
             description: |
               The {{ $labels.controller }} controller in {{ $labels.namespace }} has kept
-              failing to reconcile for 30 minutes, so OpenMeter meters, plans or
-              subscriptions are not being synced. Find the failing objects in the
+              failing to reconcile for 30 minutes, so OpenMeter meters, or what
+              billing reads before invoicing an account, are not being kept up to date. Find the failing objects in the
               SyncFailed / DeleteFailed events and the controller's "Reconciler error"
               logs:
               kubectl get events -A --field-selector reason=SyncFailed
@@ -271,9 +271,8 @@ spec:
             summary: "BillingAccount sync to OpenMeter has been failing for 30 minutes"
             description: |
               BillingAccount reconciles in {{ $labels.namespace }} have kept failing for
-              30 minutes. Each one syncs the account's OpenMeter customer, billing
-              profile, Stripe app data and invoices, so customers may not be invoiced
-              and Milo Invoices may be stale. Find the failing accounts in the
+              30 minutes. Each one syncs the account's OpenMeter customer, which its
+              usage is attributed to, so its usage may not be read or priced. Find the failing accounts in the
               SyncFailed events and the "Reconciler error" logs:
               kubectl get events -A --field-selector reason=SyncFailed
               kubectl logs -n {{ $labels.namespace }} -l control-plane=openmeter-provider | grep 'Reconciler error' | grep billingaccount
@@ -283,7 +282,7 @@ spec:
             sum by (namespace, controller) (
               increase(controller_runtime_reconcile_panics_total{
                 namespace="openmeter-system",
-                controller=~"billingaccount|meterdefinition|offer|billingentitlement"
+                controller=~"billingaccount|meterdefinition|offer-release|billingentitlement"
               }[10m])
             ) > 0
           for: 0m
@@ -299,64 +298,6 @@ spec:
               while reconciling in the last 10 minutes. controller-runtime recovered and
               will retry, but a panic is a bug. Find the stack trace in the logs:
               kubectl logs -n {{ $labels.namespace }} -l control-plane=openmeter-provider | grep -A30 'Observed a panic'
-
-    - name: openmeter.cronjobs
-      rules:
-        - alert: OpenMeterCronJobStale
-          expr: |
-            time() - max by (namespace, cronjob) (
-              kube_cronjob_status_last_successful_time{
-                namespace="openmeter-system",
-                cronjob=~"openmeter-(subscription-sync|billing-collect-invoices|billing-advance-invoices)"
-              }
-            ) > 7200
-          for: 15m
-          labels:
-            severity: critical
-            namespace: openmeter-system
-            service: billing
-            team: billing
-          annotations:
-            summary: "OpenMeter CronJob {{ $labels.cronjob }} has not succeeded recently"
-            description: |
-              CronJob {{ $labels.cronjob }} in {{ $labels.namespace }} has not completed
-              successfully in over 2 hours. Invoicing or subscription state may be drifting.
-              Check recent job pods and CronJob status:
-              kubectl get pods -n {{ $labels.namespace }} -l job-name
-
-        # Compares the CronJob's last schedule with its last success rather
-        # than kube_job_status_failed, which stays 1 for as long as a failed
-        # Job is kept in history, even after later runs succeed. The `for`
-        # covers the time a healthy run takes between being scheduled and
-        # succeeding.
-        - alert: OpenMeterCronJobFailed
-          expr: |
-            max by (namespace, cronjob) (
-              kube_cronjob_status_last_schedule_time{
-                namespace="openmeter-system",
-                cronjob=~"openmeter-(subscription-sync|billing-collect-invoices|billing-advance-invoices)"
-              }
-            )
-            >
-            max by (namespace, cronjob) (
-              kube_cronjob_status_last_successful_time{
-                namespace="openmeter-system",
-                cronjob=~"openmeter-(subscription-sync|billing-collect-invoices|billing-advance-invoices)"
-              }
-            )
-          for: 30m
-          labels:
-            severity: warning
-            namespace: openmeter-system
-            service: billing
-            team: billing
-          annotations:
-            summary: "Latest run of OpenMeter CronJob {{ $labels.cronjob }} has not succeeded"
-            description: |
-              The most recent scheduled run of CronJob {{ $labels.cronjob }} in
-              {{ $labels.namespace }} has not succeeded for 30 minutes. Check its Jobs
-              and their pod logs:
-              kubectl get jobs -n {{ $labels.namespace }} --sort-by=.metadata.creationTimestamp | grep {{ $labels.cronjob }}
 
     - name: openmeter.database
       rules:

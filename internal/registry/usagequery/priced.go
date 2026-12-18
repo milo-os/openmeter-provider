@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/alpacahq/alpacadecimal"
+	"golang.org/x/sync/errgroup"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	usagev1alpha1 "go.miloapis.com/billing/api/usage/v1alpha1"
@@ -26,18 +26,29 @@ import (
 // taken to have all of its usage, apart from late events replayed later.
 const DefaultUsageSettleTime = 2 * time.Hour
 
-// pricer prices one billing account's usage line by line from the Offers a
-// priced query names, the way an invoice bills it: for each Offer's part of
-// the time range, every usage price of the Offer is priced with OpenMeter's
-// rating library, tiered prices continuing from the usage since
-// tierStartTime.
+// pricer prices one billing account's usage line by line from Offers, the
+// way an invoice bills it: for each Offer's part of the time range, every
+// usage price of the Offer is priced with OpenMeter's rating library, tiered
+// prices continuing from the usage since tierStart. A priced query names the
+// Offers; a query's spend reads them from the account's entitlement (see
+// spend.go).
 type pricer struct {
 	milo      client.Reader
 	openMeter openmeter.Client
-	spec      *usagev1alpha1.UsageQuerySpec
+	// offers are the Offers to price with, each over its part of the time
+	// range.
+	offers []usagev1alpha1.UsagePricingOffer
+	// tierStart is where tiered prices and free allowances start counting
+	// usage.
+	tierStart time.Time
 	// customer is the account's OpenMeter customer: empty when it has none,
 	// so it has no usage.
 	customer openmeter.CustomerID
+	// meters, when set, limits pricing to the usage of these meters, by
+	// MeterDefinition name. projects then narrows it to those projects'
+	// usage, through each meter's project group-by key.
+	meters   map[string]meterPlan
+	projects []string
 }
 
 // pricedLine is a line to price: one usage price over one Offer's part of
@@ -51,13 +62,23 @@ type pricedLine struct {
 
 // run returns the lines, or why there are none. Lines are all or nothing.
 func (p *pricer) run(ctx context.Context) ([]usagev1alpha1.PricedUsageLine, string) {
+	todo, problem := p.lines(ctx)
+	if problem != "" {
+		return nil, problem
+	}
+	return p.price(ctx, todo)
+}
+
+// lines are the lines to price: every usage price of each Offer, over the
+// Offer's part of the time range, or why they can't be read.
+func (p *pricer) lines(ctx context.Context) ([]pricedLine, string) {
 	var definitions billingv1alpha1.MeterDefinitionList
 	if err := p.milo.List(ctx, &definitions); err != nil {
 		return nil, fmt.Sprintf("could not list MeterDefinitions: %v", err)
 	}
 
 	var todo []pricedLine
-	for _, o := range p.spec.Pricing.Offers {
+	for _, o := range p.offers {
 		var offer billingv1alpha1.Offer
 		if err := p.milo.Get(ctx, client.ObjectKey{Name: o.Name}, &offer); err != nil {
 			return nil, fmt.Sprintf("could not read Offer %q: %v", o.Name, err)
@@ -70,6 +91,9 @@ func (p *pricer) run(ctx context.Context) ([]usagev1alpha1.PricedUsageLine, stri
 			return nil, fmt.Sprintf("could not read the prices of Offer %q: %v", o.Name, err)
 		}
 		for _, price := range prices {
+			if _, read := p.meters[price.MeterDefinition]; p.meters != nil && !read {
+				continue
+			}
 			todo = append(todo, pricedLine{
 				offer:    o.Name,
 				price:    price,
@@ -81,6 +105,11 @@ func (p *pricer) run(ctx context.Context) ([]usagev1alpha1.PricedUsageLine, stri
 			})
 		}
 	}
+	return todo, ""
+}
+
+// price prices the lines. Lines are all or nothing.
+func (p *pricer) price(ctx context.Context, todo []pricedLine) ([]usagev1alpha1.PricedUsageLine, string) {
 	if p.customer == "" || len(todo) == 0 {
 		return []usagev1alpha1.PricedUsageLine{}, ""
 	}
@@ -94,7 +123,7 @@ func (p *pricer) run(ctx context.Context) ([]usagev1alpha1.PricedUsageLine, stri
 	g.SetLimit(meterQueries)
 	for i, l := range todo {
 		g.Go(func() error {
-			line, err := p.price(gctx, l)
+			line, err := p.priceLine(gctx, l)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -120,10 +149,10 @@ func (p *pricer) run(ctx context.Context) ([]usagev1alpha1.PricedUsageLine, stri
 	return out, ""
 }
 
-// price prices one line, or returns nil when it has no usage.
-func (p *pricer) price(ctx context.Context, l pricedLine) (*usagev1alpha1.PricedUsageLine, error) {
+// priceLine prices one line, or returns nil when it has no usage.
+func (p *pricer) priceLine(ctx context.Context, l pricedLine) (*usagev1alpha1.PricedUsageLine, error) {
 	card := l.price.Card
-	quantity, err := p.usage(ctx, card, l.from, l.to)
+	quantity, err := p.usage(ctx, l, l.from, l.to)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", l.price.ServicePricing.Name, err)
 	}
@@ -134,13 +163,9 @@ func (p *pricer) price(ctx context.Context, l pricedLine) (*usagev1alpha1.Priced
 	// Tiers and free allowances count the usage since tierStartTime,
 	// across Offers, so an Offer change mid-period doesn't restart them.
 	earlier := alpacadecimal.Zero
-	tierStart := p.spec.StartTime.Time
-	if p.spec.Pricing.TierStartTime != nil {
-		tierStart = p.spec.Pricing.TierStartTime.Time
-	}
-	tierStart = tierStart.Truncate(time.Second)
+	tierStart := p.tierStart.Truncate(time.Second)
 	if openmeter.PriceNeedsEarlierUsage(card.Price) && tierStart.Before(l.from) {
-		if earlier, err = p.usage(ctx, card, tierStart, l.from); err != nil {
+		if earlier, err = p.usage(ctx, l, tierStart, l.from); err != nil {
 			return nil, fmt.Errorf("%s: %w", l.price.ServicePricing.Name, err)
 		}
 	}
@@ -181,16 +206,25 @@ func (p *pricer) price(ctx context.Context, l pricedLine) (*usagev1alpha1.Priced
 	return line, nil
 }
 
-// usage is the customer's usage between from and to that card prices,
-// through its feature's filters.
-func (p *pricer) usage(ctx context.Context, card openmeter.UsageRateCard, from, to time.Time) (alpacadecimal.Decimal, error) {
-	rows, err := p.openMeter.QueryMeter(ctx, openmeter.MeterQuery{
+// usage is the customer's usage between from and to that l's card prices,
+// through its feature's filters, and the projects when set.
+func (p *pricer) usage(ctx context.Context, l pricedLine, from, to time.Time) (alpacadecimal.Decimal, error) {
+	card := l.price.Card
+	q := openmeter.MeterQuery{
 		Slug:        card.MeterSlug,
 		From:        from,
 		To:          to,
 		CustomerIDs: []openmeter.CustomerID{p.customer},
 		Filters:     card.Filters,
-	})
+	}
+	if len(p.projects) > 0 {
+		key, ok := p.meters[l.price.MeterDefinition].groupByKeys[billingv1alpha1.SystemDimensionProjectName]
+		if !ok {
+			return alpacadecimal.Zero, errMeterLacksDimension
+		}
+		q.FilterGroupBy = map[string][]string{key: p.projects}
+	}
+	rows, err := p.openMeter.QueryMeter(ctx, q)
 	if err != nil {
 		return alpacadecimal.Zero, fmt.Errorf("meter %s: %w", card.MeterSlug, err)
 	}

@@ -10,7 +10,6 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"github.com/spf13/cobra"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -27,8 +26,6 @@ import (
 	"go.miloapis.com/openmeter-provider/internal/config"
 	"go.miloapis.com/openmeter-provider/internal/controller"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
-	"go.miloapis.com/openmeter-provider/internal/stripe"
-	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 )
 
 var (
@@ -41,7 +38,6 @@ func init() {
 	utilruntime.Must(config.AddToScheme(scheme))
 	utilruntime.Must(config.RegisterDefaults(scheme))
 	utilruntime.Must(billingv1alpha1.AddToScheme(scheme))
-	utilruntime.Must(stripev1alpha1.AddToScheme(scheme))
 }
 
 func newControllerManagerCommand(info BuildInfo) *cobra.Command {
@@ -50,7 +46,6 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 		leaderElectionNamespace string
 		probeAddr               string
 		serverConfigFile        string
-		stripeAPIKeyFile        string
 	)
 
 	opts := zap.Options{}
@@ -131,9 +126,6 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 			}
 
 			if serverConfig.OpenMeter != nil {
-				if err := serverConfig.OpenMeter.NewAccounts.Validate(); err != nil {
-					return err
-				}
 				openMeterClient, err := openmeter.NewClient(
 					serverConfig.OpenMeter.ServerURL,
 					serverConfig.OpenMeter.APISecret,
@@ -146,50 +138,26 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 				}).SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating MeterDefinition controller: %w", err)
 				}
-				// Every Invoice links to its Stripe page, so the key is
-				// required: fail now rather than run without the links.
-				stripeInvoices, err := stripe.NewInvoices(stripeAPIKeyFile)
-				if err != nil {
-					return fmt.Errorf("--stripe-api-key-file: %w", err)
-				}
-				invoiceWriter, err := newInvoiceWriter(serverConfig.InvoiceWriter)
-				if err != nil {
-					return err
-				}
 				if err = (&controller.BillingAccountReconciler{
 					OpenMeterClient: openMeterClient,
-					Stripe:          stripeInvoices,
-					InvoiceWriter:   invoiceWriter,
 				}).SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating BillingAccount controller: %w", err)
 				}
-				if err = (&controller.OfferReconciler{
-					OpenMeterClient: openMeterClient,
-				}).SetupWithManager(mgr); err != nil {
-					return fmt.Errorf("creating Offer controller: %w", err)
-				}
 				if err = (&controller.BillingEntitlementReconciler{
-					OpenMeterClient:            openMeterClient,
-					BillingInvoicesNewAccounts: serverConfig.OpenMeter.NewAccounts == config.AccountInvoicerBilling,
+					OpenMeterClient: openMeterClient,
 				}).SetupWithManager(mgr); err != nil {
 					return fmt.Errorf("creating BillingEntitlement controller: %w", err)
 				}
-				invoiceRequests := &controller.InvoiceRequestReconciler{
-					OpenMeterClient: openMeterClient,
-				}
-				if err = invoiceRequests.SetupWithManager(mgr); err != nil {
-					return fmt.Errorf("creating InvoiceRequest controller: %w", err)
-				}
-				if err = (&controller.ChargeReleaseReconciler{}).SetupWithManager(mgr); err != nil {
-					return fmt.Errorf("creating charge release controller: %w", err)
+				if err = (&controller.OfferReleaseReconciler{}).SetupWithManager(mgr); err != nil {
+					return fmt.Errorf("creating offer release controller: %w", err)
 				}
 				if err := controller.AddIndexers(ctx, mgr.GetFieldIndexer()); err != nil {
 					return fmt.Errorf("adding indexers: %w", err)
 				}
-				setupLog.Info("OpenMeter meter-definition, billing-account, offer, and billing-entitlement controllers registered",
+				setupLog.Info("OpenMeter meter-definition, billing-account and billing-entitlement controllers registered",
 					"server", serverConfig.OpenMeter.ServerURL)
 			} else {
-				setupLog.Info("openMeter not configured; meter-definition, billing-account, offer, and billing-entitlement controllers disabled")
+				setupLog.Info("openMeter not configured; meter-definition, billing-account and billing-entitlement controllers disabled")
 			}
 
 			if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -222,9 +190,6 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 			"Enabling this will ensure there is only one active controller manager.")
 	cmd.Flags().StringVar(&leaderElectionNamespace, "leader-elect-namespace", "", "The namespace to use for leader election.")
 	cmd.Flags().StringVar(&serverConfigFile, "server-config", "", "Path to the server config file.")
-	cmd.Flags().StringVar(&stripeAPIKeyFile, "stripe-api-key-file", "",
-		"Path to the API key of the Stripe account OpenMeter invoices in, used to link each Invoice to its Stripe page "+
-			"(status.documentUri). Required when OpenMeter is configured.")
 
 	// zap.Options.BindFlags accepts *flag.FlagSet (stdlib). Bridge via pflag's
 	// AddGoFlagSet so the zap flags are surfaced on the cobra command.
@@ -233,22 +198,4 @@ func newControllerManagerCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().AddGoFlagSet(zapFlags)
 
 	return cmd
-}
-
-// newInvoiceWriter is the invoice writer cfg configures, or nil when it's
-// off.
-func newInvoiceWriter(cfg *config.InvoiceWriterConfig) (*controller.InvoiceWriter, error) {
-	if cfg == nil {
-		return nil, nil
-	}
-	w := &controller.InvoiceWriter{AppName: cfg.App()}
-	if cfg.AccountSelector != nil {
-		selector, err := metav1.LabelSelectorAsSelector(cfg.AccountSelector)
-		if err != nil {
-			return nil, fmt.Errorf("invoiceWriter.accountSelector: %w", err)
-		}
-		w.Selector = selector
-	}
-	ctrl.Log.WithName("setup").Info("invoice writer on", "app", w.AppName, "accounts", cfg.AccountSelector)
-	return w, nil
 }

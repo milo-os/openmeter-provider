@@ -193,6 +193,9 @@ func (o *Options) Config(serverConfig *config.OpenMeterProviderOperator) (*usage
 			MiloCache: miloCache,
 			MiloObjects: []client.Object{
 				&billingv1alpha1.BillingAccount{},
+				// A query's spend prices each account's usage with the
+				// Offers its entitlement records it was on.
+				&billingv1alpha1.BillingEntitlement{},
 				// A BillingAccountLedger is worked out from the account's
 				// Invoices and its StripeCustomer's balance, read from this
 				// cache and never from Milo on a request.

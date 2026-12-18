@@ -685,3 +685,10 @@ func TestEnsureCustomer_EmptyDesiredCurrencyDoesNotLoop(t *testing.T) {
 		t.Errorf("stored currency = %v, want the original USD left untouched", stored.Currency)
 	}
 }
+
+func derefOrEmpty(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

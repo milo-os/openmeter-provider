@@ -4,7 +4,6 @@ package usagequery
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,60 +12,37 @@ import (
 	"time"
 
 	"github.com/alpacahq/alpacadecimal"
-	om "github.com/openmeterio/openmeter/api/client/go"
-	"github.com/openmeterio/openmeter/openmeter/productcatalog"
-	"github.com/openmeterio/openmeter/pkg/datetime"
-	"github.com/openmeterio/openmeter/pkg/timeutil"
 	"golang.org/x/sync/errgroup"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	usagev1alpha1 "go.miloapis.com/billing/api/usage/v1alpha1"
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	"go.miloapis.com/openmeter-provider/internal/openmeter"
 )
 
-// spendCalculator prices each meter's usage with the plans the billing
-// accounts are subscribed to, the way OpenMeter prices it on their invoices:
-// for every usage rate card of a subscription's plan version whose feature
-// reads a queried meter, the usage it covers in the time range is split at
-// billing period boundaries and each part is priced with the card's price
-// and unit conversion, tiered prices continuing from the usage earlier in
-// that period.
+// spendCalculator prices each meter's usage the way billing invoices it: for
+// every billing account, with the Offers its BillingEntitlement records it
+// was on over the time range (status.offers), through the same pricer a
+// priced query uses. Tiered prices count from the start of the time range.
+// An account with no entitlement, or no Offer yet, has no spend.
 type spendCalculator struct {
+	milo      client.Reader
 	openMeter openmeter.Client
 	spec      *usagev1alpha1.UsageQuerySpec
 	customers []accountCustomer
 	projects  []string
-
-	// rateCards caches each plan version's usage rate cards by plan id:
-	// accounts on the same Offer share them.
-	mu        sync.Mutex
-	rateCards map[string][]openmeter.UsageRateCard
 }
+
+// spendAccounts bounds how many accounts one query prices at once; each
+// prices its lines meterQueries at a time.
+const spendAccounts = 4
 
 // spendResult is one meter's spend, or why it has none.
 type spendResult struct {
 	spend *usagev1alpha1.UsageSpend
 	err   string
-}
-
-// pricedRange is the usage of one subscription item over part of one billing
-// period, to be priced.
-type pricedRange struct {
-	plan       int
-	customer   openmeter.CustomerID
-	currency   string
-	price      *productcatalog.Price
-	unitConfig *productcatalog.UnitConfig
-	filters    map[string]om.FilterString
-	discounts  *productcatalog.Discounts
-	// from and to bound the usage to price; earlierFrom is where the
-	// billing period's usage starts counting for this item, so tiered
-	// prices continue from the usage between earlierFrom and from. Like
-	// OpenMeter, it reaches back no further than the subscription's start:
-	// a plan changed mid-period continues its tiers on a bridge plan
-	// instead, whose tiers already start further along (see
-	// openmeter.BridgePlanKey).
-	from, to, earlierFrom time.Time
 }
 
 // meterSpendTotal accumulates one meter's spend.
@@ -77,43 +53,73 @@ type meterSpendTotal struct {
 	errs       []string
 }
 
-func (c *spendCalculator) run(ctx context.Context, plans []meterPlan) []spendResult {
+// run prices the meters in plans, but for those skip marks: meters whose
+// usage could not be read.
+func (c *spendCalculator) run(ctx context.Context, plans []meterPlan, skip []bool) []spendResult {
 	results := make([]spendResult, len(plans))
 	totals := make([]meterSpendTotal, len(plans))
-	for i := range totals {
+	meters := map[string]meterPlan{}
+	index := map[string]int{}
+	for i, p := range plans {
 		totals[i].currencies = map[string]bool{}
-	}
-	var mu sync.Mutex
-	fail := func(plan int, err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		totals[plan].errs = append(totals[plan].errs, err.Error())
-	}
-
-	ranges, err := c.pricedRanges(ctx, plans)
-	if err != nil {
-		for i := range results {
-			results[i].err = fmt.Sprintf("could not read the billing accounts' plans: %v", err)
+		if !skip[i] {
+			meters[p.definition.Name] = p
+			index[p.definition.Name] = i
 		}
+	}
+	if len(meters) == 0 {
 		return results
 	}
-	for _, r := range ranges {
-		totals[r.plan].priced = true
-		totals[r.plan].currencies[r.currency] = true
-	}
 
+	var mu sync.Mutex
+	failAll := func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, i := range index {
+			totals[i].errs = append(totals[i].errs, msg)
+		}
+	}
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(meterQueries)
-	for _, r := range ranges {
+	g.SetLimit(spendAccounts)
+	for _, customer := range c.customers {
 		g.Go(func() error {
-			cost, err := c.priceRange(gctx, plans[r.plan], r)
+			offers, err := c.offers(gctx, customer.account)
 			if err != nil {
-				fail(r.plan, err)
+				failAll(fmt.Sprintf("could not read billing account %s's offers: %v", customer.account.Name, err))
 				return nil
 			}
+			if len(offers) == 0 {
+				return nil
+			}
+			p := &pricer{
+				milo: c.milo, openMeter: c.openMeter, offers: offers, tierStart: c.spec.StartTime.Time,
+				customer: customer.id, meters: meters, projects: c.projects,
+			}
+			todo, problem := p.lines(gctx)
+			if problem != "" {
+				failAll(problem)
+				return nil
+			}
+			lines, problem := p.price(gctx, todo)
 			mu.Lock()
-			totals[r.plan].cost = totals[r.plan].cost.Add(cost)
-			mu.Unlock()
+			defer mu.Unlock()
+			for _, l := range todo {
+				i := index[l.price.MeterDefinition]
+				totals[i].priced = true
+				totals[i].currencies[l.currency] = true
+				if problem != "" {
+					totals[i].errs = append(totals[i].errs, problem)
+				}
+			}
+			for _, l := range lines {
+				cost, err := lineCost(l)
+				i := index[l.MeterDefinition]
+				if err != nil {
+					totals[i].errs = append(totals[i].errs, err.Error())
+					continue
+				}
+				totals[i].cost = totals[i].cost.Add(cost)
+			}
 			return nil
 		})
 	}
@@ -125,7 +131,7 @@ func (c *spendCalculator) run(ctx context.Context, plans []meterPlan) []spendRes
 			slices.Sort(t.errs)
 			results[i].err = "could not price the usage: " + strings.Join(slices.Compact(t.errs), "; ")
 		case !t.priced:
-			// No plan prices this meter: its usage is not billed.
+			// No Offer prices this meter: its usage is not billed.
 		case len(t.currencies) > 1:
 			results[i].err = fmt.Sprintf("the billing accounts are billed in different currencies (%s)",
 				strings.Join(slices.Sorted(maps.Keys(t.currencies)), ", "))
@@ -142,229 +148,66 @@ func (c *spendCalculator) run(ctx context.Context, plans []meterPlan) []spendRes
 	return results
 }
 
-// pricedRanges lists, for every billing account, the parts of the time range
-// each subscription item prices for a queried meter.
-func (c *spendCalculator) pricedRanges(ctx context.Context, plans []meterPlan) ([]pricedRange, error) {
-	planBySlug := make(map[string]int, len(plans))
-	for i, p := range plans {
-		planBySlug[p.slug] = i
+// lineCost is what a priced line costs.
+func lineCost(l usagev1alpha1.PricedUsageLine) (cost openmeter.UsageCost, err error) {
+	if cost.Amount, err = alpacadecimal.NewFromString(l.Amount); err != nil {
+		return cost, fmt.Errorf("line %s: amount %q: %w", l.ServiceKey, l.Amount, err)
 	}
-
-	var (
-		mu  sync.Mutex
-		out []pricedRange
-	)
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(meterQueries)
-	for _, customer := range c.customers {
-		g.Go(func() error {
-			ranges, err := c.customerRanges(gctx, customer, planBySlug)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			out = append(out, ranges...)
-			mu.Unlock()
-			return nil
-		})
+	if cost.BeforeDiscounts, err = alpacadecimal.NewFromString(l.AmountBeforeDiscounts); err != nil {
+		return cost, fmt.Errorf("line %s: amount before discounts %q: %w", l.ServiceKey, l.AmountBeforeDiscounts, err)
 	}
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *spendCalculator) customerRanges(ctx context.Context, customer accountCustomer, planBySlug map[string]int) ([]pricedRange, error) {
-	start, end := c.spec.StartTime.Time, c.spec.EndTime.Time
-
-	subs, err := c.openMeter.ListSubscriptions(ctx, customer.key)
-	if errors.Is(err, openmeter.ErrCustomerNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	var out []pricedRange
-	for _, sub := range subs {
-		if sub.DeletedAt != nil || sub.Plan == nil || !overlaps(sub.ActiveFrom, sub.ActiveTo, start, end) {
-			continue
-		}
-		cards, err := c.planRateCards(ctx, sub.Plan.Id)
-		if err != nil {
-			return nil, fmt.Errorf("subscription %s: %w", sub.Id, err)
-		}
-		for _, card := range cards {
-			ranges, err := cardRanges(sub, card, planBySlug, start, end)
-			if err != nil {
-				return nil, fmt.Errorf("subscription %s rate card %s: %w", sub.Id, card.Key, err)
-			}
-			for i := range ranges {
-				ranges[i].customer = customer.id
-			}
-			out = append(out, ranges...)
-		}
-	}
-	return out, nil
-}
-
-// planRateCards returns the usage rate cards of the plan version planID,
-// reading each plan version once per query.
-func (c *spendCalculator) planRateCards(ctx context.Context, planID string) ([]openmeter.UsageRateCard, error) {
-	c.mu.Lock()
-	cards, ok := c.rateCards[planID]
-	c.mu.Unlock()
-	if ok {
-		return cards, nil
-	}
-	cards, err := c.openMeter.PlanUsageRateCards(ctx, planID)
-	if err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	if c.rateCards == nil {
-		c.rateCards = map[string][]openmeter.UsageRateCard{}
-	}
-	c.rateCards[planID] = cards
-	c.mu.Unlock()
-	return cards, nil
-}
-
-// cardRanges splits the part of [start, end) the subscription was active in
-// at the card's billing period boundaries. It returns nothing for cards that
-// price no queried meter. A subscription bills one plan version for its whole
-// life (changes and migrations start a new subscription), so the card is
-// active exactly while the subscription is.
-func cardRanges(sub om.Subscription, card openmeter.UsageRateCard, planBySlug map[string]int, start, end time.Time) ([]pricedRange, error) {
-	plan, ok := planBySlug[card.MeterSlug]
-	if !ok {
-		return nil, nil
-	}
-
-	from := latest(sub.ActiveFrom, start)
-	to := end
-	if sub.ActiveTo != nil && sub.ActiveTo.Before(to) {
-		to = *sub.ActiveTo
-	}
-	if !from.Before(to) {
-		return nil, nil
-	}
-
-	cadence := sub.BillingCadence
-	if card.BillingCadence != "" {
-		cadence = card.BillingCadence
-	}
-	interval, err := datetime.ISODurationString(cadence).Parse()
-	if err != nil {
-		return nil, fmt.Errorf("billing cadence %q: %w", cadence, err)
-	}
-	periods, err := timeutil.NewRecurrenceFromISODuration(interval, sub.BillingAnchor)
-	if err != nil {
-		return nil, fmt.Errorf("billing cadence %q: %w", cadence, err)
-	}
-
-	var out []pricedRange
-	for t := from; t.Before(to); {
-		period, err := periods.GetPeriodAt(t)
-		if err != nil {
-			return nil, fmt.Errorf("billing period at %s: %w", t.Format(time.RFC3339), err)
-		}
-		partEnd := to
-		if period.To.Before(partEnd) {
-			partEnd = period.To
-		}
-		// OpenMeter's billing truncates line periods to whole seconds
-		// (streaming.MinimumWindowSizeDuration); so do these.
-		r := pricedRange{
-			plan:        plan,
-			currency:    string(sub.Currency),
-			price:       card.Price,
-			unitConfig:  card.UnitConfig,
-			filters:     card.Filters,
-			discounts:   card.Discounts,
-			from:        t.Truncate(time.Second),
-			to:          partEnd.Truncate(time.Second),
-			earlierFrom: latest(period.From, sub.ActiveFrom).Truncate(time.Second),
-		}
-		if r.from.Before(r.to) {
-			out = append(out, r)
-		}
-		t = partEnd
-	}
-	return out, nil
-}
-
-// priceRange queries the usage r covers, and the usage earlier in its billing
-// period when the price needs it, and prices it.
-func (c *spendCalculator) priceRange(ctx context.Context, plan meterPlan, r pricedRange) (openmeter.UsageCost, error) {
-	quantity, err := c.usage(ctx, plan, r, r.from, r.to)
-	if err != nil {
-		return openmeter.UsageCost{}, err
-	}
-	if quantity.IsZero() {
-		return openmeter.UsageCost{}, nil
-	}
-	earlier := alpacadecimal.Zero
-	if openmeter.PriceNeedsEarlierUsage(r.price) && r.earlierFrom.Before(r.from) {
-		if earlier, err = c.usage(ctx, plan, r, r.earlierFrom, r.from); err != nil {
-			return openmeter.UsageCost{}, err
-		}
-	}
-	cost, err := openmeter.PriceUsage(openmeter.UsageToPrice{
-		Price:                 r.price,
-		UnitConfig:            r.unitConfig,
-		Discounts:             r.discounts,
-		Currency:              r.currency,
-		From:                  r.from,
-		To:                    r.to,
-		Quantity:              quantity,
-		PreLinePeriodQuantity: earlier,
-	})
-	if err != nil {
-		return openmeter.UsageCost{}, fmt.Errorf("meter %s: %w", plan.definition.Name, err)
+	if cost.Discount, err = alpacadecimal.NewFromString(l.DiscountAmount); err != nil {
+		return cost, fmt.Errorf("line %s: discount %q: %w", l.ServiceKey, l.DiscountAmount, err)
 	}
 	return cost, nil
 }
 
-// usage is the meter's usage between from and to that r's rate card covers:
-// the customer's, through the feature's filters and the query's project
-// filter.
-func (c *spendCalculator) usage(ctx context.Context, plan meterPlan, r pricedRange, from, to time.Time) (alpacadecimal.Decimal, error) {
-	q := openmeter.MeterQuery{
-		Slug:        plan.slug,
-		From:        from,
-		To:          to,
-		CustomerIDs: []openmeter.CustomerID{r.customer},
-		Filters:     r.filters,
+// offers are the Offers the account was on over the query's time range,
+// from its BillingEntitlement's history, as billing prices them for an
+// invoice. None when it has no entitlement.
+func (c *spendCalculator) offers(ctx context.Context, account types.NamespacedName) ([]usagev1alpha1.UsagePricingOffer, error) {
+	var list billingv1alpha1.BillingEntitlementList
+	if err := c.milo.List(ctx, &list, client.InNamespace(account.Namespace)); err != nil {
+		return nil, err
 	}
-	if len(c.projects) > 0 {
-		key, ok := plan.groupByKeys[billingv1alpha1.SystemDimensionProjectName]
-		if !ok {
-			return alpacadecimal.Zero, errMeterLacksDimension
+	var be *billingv1alpha1.BillingEntitlement
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Spec.BillingAccountRef.Name != account.Name {
+			continue
 		}
-		q.FilterGroupBy = map[string][]string{key: c.projects}
+		// Billing allows one entitlement per account that isn't being
+		// deleted.
+		if be == nil || be.DeletionTimestamp != nil {
+			be = item
+		}
 	}
-	rows, err := c.openMeter.QueryMeter(ctx, q)
-	if err != nil {
-		return alpacadecimal.Zero, fmt.Errorf("meter %s: %w", plan.definition.Name, err)
+	if be == nil {
+		return nil, nil
 	}
-	total := alpacadecimal.Zero
-	for _, row := range rows {
-		total = total.Add(alpacadecimal.NewFromFloat(row.Value))
-	}
-	return total, nil
+	return offersOver(be.Status.Offers, c.spec.StartTime.UTC(), c.spec.EndTime.UTC()), nil
 }
 
-func overlaps(from time.Time, to *time.Time, start, end time.Time) bool {
-	return from.Before(end) && (to == nil || to.After(start))
-}
-
-func latest(first time.Time, rest ...time.Time) time.Time {
-	out := first
-	for _, t := range rest {
-		if t.After(out) {
-			out = t
+// offersOver is the Offers that applied to each part of [start, end), from
+// an account's history, covering it exactly. The first Offer covers from
+// start. It's how billing's invoice run reads the history.
+func offersOver(history []billingv1alpha1.OfferPeriod, start, end time.Time) []usagev1alpha1.UsagePricingOffer {
+	var out []usagev1alpha1.UsagePricingOffer
+	for i, o := range history {
+		from, to := o.From.UTC(), end
+		if i+1 < len(history) {
+			to = history[i+1].From.UTC()
 		}
+		if from.Before(start) || i == 0 {
+			from = start
+		}
+		if to.After(end) {
+			to = end
+		}
+		if !from.Before(to) {
+			continue
+		}
+		out = append(out, usagev1alpha1.UsagePricingOffer{Name: o.Name, StartTime: metav1.NewTime(from), EndTime: metav1.NewTime(to)})
 	}
 	return out
 }

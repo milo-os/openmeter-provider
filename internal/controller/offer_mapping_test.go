@@ -4,11 +4,11 @@ package controller
 
 import (
 	"errors"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,21 +35,6 @@ func baseOffer() *billingv1alpha1.Offer {
 		},
 		Spec: billingv1alpha1.OfferSpec{
 			LaunchStage: billingv1alpha1.OfferLaunchStageGA,
-		},
-	}
-}
-
-// cpuMeter returns a MeterDefinition whose metadata.name deliberately differs
-// from its canonical reverse-DNS meterName — the exact shape that used to
-// break feature creation (the slug was once derived from metadata.name).
-func cpuMeter() *billingv1alpha1.MeterDefinition {
-	return &billingv1alpha1.MeterDefinition{
-		ObjectMeta: metav1.ObjectMeta{Name: "cpu-meter"},
-		Spec: billingv1alpha1.MeterDefinitionSpec{
-			MeterName: "compute.miloapis.com/cpu",
-			Measurement: billingv1alpha1.MeterMeasurement{
-				Dimensions: []string{"region", "tier"},
-			},
 		},
 	}
 }
@@ -750,13 +735,9 @@ func TestBuildOfferMapping_FilterKeysUseMeterGroupByKey(t *testing.T) {
 }
 
 func TestBuildOfferMapping_Deterministic(t *testing.T) {
-	h1, err := mustMapping(t, cpuOffer()).Plan.SpecHash()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h2, _ := mustMapping(t, cpuOffer()).Plan.SpecHash()
-	if h1 != h2 {
-		t.Fatalf("same Offer produced different plan hashes; every reconcile would publish a new version")
+	a, b := mustMapping(t, cpuOffer()), mustMapping(t, cpuOffer())
+	if !reflect.DeepEqual(a.Plan, b.Plan) || !reflect.DeepEqual(a.Features, b.Features) {
+		t.Fatalf("same Offer produced different mappings")
 	}
 }
 
@@ -1043,27 +1024,5 @@ func TestBuildOfferMapping_FeeWithPeriods(t *testing.T) {
 	m := mustMapping(t, offer)
 	if rc, _ := mustFlatRateCard(t, m.Plan.Phases[0], 0); rc.Key != flatFeeKey(offer.Spec.ServicePricings[len(offer.Spec.ServicePricings)-1]) {
 		t.Errorf("rate card key = %q, want the fee's item key", rc.Key)
-	}
-}
-
-func TestFeeEndsAt(t *testing.T) {
-	start := time.Date(2026, time.November, 12, 0, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		interval billingv1alpha1.ChargeInterval
-		periods  int32
-		want     time.Time
-	}{
-		{billingv1alpha1.ChargeIntervalMonthly, 3, time.Date(2027, time.February, 12, 0, 0, 0, 0, time.UTC)},
-		{"", 36, time.Date(2029, time.November, 12, 0, 0, 0, 0, time.UTC)},
-		{billingv1alpha1.ChargeIntervalQuarterly, 4, time.Date(2027, time.November, 12, 0, 0, 0, 0, time.UTC)},
-		{billingv1alpha1.ChargeIntervalAnnual, 3, time.Date(2029, time.November, 12, 0, 0, 0, 0, time.UTC)},
-	} {
-		if got := feeEndsAt(start, tc.interval, tc.periods); !got.Equal(tc.want) {
-			t.Errorf("%s × %d: %s, want %s", tc.interval, tc.periods, got, tc.want)
-		}
-	}
-	// The 31st into a shorter month, as billing's FeeEndsAt does.
-	if got := feeEndsAt(time.Date(2027, time.January, 31, 0, 0, 0, 0, time.UTC), "", 1); !got.Equal(time.Date(2027, time.February, 28, 0, 0, 0, 0, time.UTC)) {
-		t.Errorf("31 January + 1 month = %s, want 28 February", got)
 	}
 }

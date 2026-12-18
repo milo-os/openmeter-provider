@@ -4,7 +4,6 @@ package controller
 
 import (
 	"testing"
-	"time"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 )
@@ -25,7 +24,7 @@ func monthlyFee(name, key, location string, quantity int32) billingv1alpha1.Serv
 }
 
 // One pricing on an Offer at two locations is two rate cards, each with its
-// own amount and end.
+// own amount.
 func TestBuildOfferMapping_OnePricingAtTwoLocations(t *testing.T) {
 	offer := baseOffer()
 	dallas, chicago := monthlyFee("rack-v1", "rack-v1-dal-1", "dal-1", 2), monthlyFee("rack-v1", "rack-v1-chi-1", "chi-1", 1)
@@ -37,12 +36,6 @@ func TestBuildOfferMapping_OnePricingAtTwoLocations(t *testing.T) {
 	second, secondPrice := mustFlatRateCard(t, m.Plan.Phases[0], 1)
 	if first.Key == second.Key || firstPrice.Amount != "2000.00" || secondPrice.Amount != "1000.00" {
 		t.Errorf("rate cards %q for %s and %q for %s, want two keys, for 2000.00 and 1000.00", first.Key, firstPrice.Amount, second.Key, secondPrice.Amount)
-	}
-	start := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
-	ends, _ := feeEnds(offer, start)
-	if len(ends) != 2 || ends[0].ItemKey != first.Key || !ends[0].EndsAt.Equal(start.AddDate(0, 3, 0)) ||
-		ends[1].ItemKey != second.Key || !ends[1].EndsAt.Equal(start.AddDate(0, 6, 0)) {
-		t.Errorf("fee ends = %+v, want %s in 3 months and %s in 6", ends, first.Key, second.Key)
 	}
 }
 

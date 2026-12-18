@@ -19,14 +19,6 @@ env:
   TEST_INFRA_CLUSTER_NAME: test-infra
   IMAGE_NAME: ghcr.io/milo-os/openmeter-provider
   IMAGE_TAG: dev
-  # TEST-MODE (sandbox) Stripe key ONLY — must be an sk_test_... key, never
-  # a live/production key. Lets `task dev:install-stripe-app` (part of
-  # `task ci:setup` / dev:install-dependencies) install a Stripe test-mode
-  # app on the dev OpenMeter instance, so the billingaccount e2e suite's
-  # Stripe-app-data assertions run for real instead of skipping. Gracefully
-  # skips itself if this secret isn't configured on the repo (see
-  # Taskfile.yaml's dev:install-stripe-app).
-  STRIPE_TEST_API_KEY: ${{ secrets.STRIPE_TEST_API_KEY }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}

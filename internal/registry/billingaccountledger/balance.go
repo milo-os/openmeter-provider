@@ -15,8 +15,6 @@ import (
 	"go.miloapis.com/billing/api/usage/ledger"
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
-
-	"go.miloapis.com/openmeter-provider/internal/controller"
 )
 
 // customerBalance is what an account's StripeCustomer says about the
@@ -99,7 +97,7 @@ func balanceChanges(transactions []stripev1alpha1.StripeCustomerBalanceTransacti
 func stripeInvoiceNames(invoices []billingv1alpha1.Invoice) map[string]string {
 	names := map[string]string{}
 	for i := range invoices {
-		if id := invoices[i].Annotations[controller.StripeInvoiceKeyAnnotation]; id != "" {
+		if id := invoices[i].Annotations[stripeInvoiceKeyAnnotation]; id != "" {
 			names[id] = invoices[i].Name
 		}
 	}

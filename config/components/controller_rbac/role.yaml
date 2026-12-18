@@ -16,7 +16,6 @@ rules:
   resources:
   - billingaccounts
   - billingentitlements
-  - charges
   - meterdefinitions
   - offers
   verbs:
@@ -30,7 +29,6 @@ rules:
   resources:
   - billingaccounts/finalizers
   - billingentitlements/finalizers
-  - charges/finalizers
   - meterdefinitions/finalizers
   - offers/finalizers
   verbs:
@@ -38,52 +36,8 @@ rules:
 - apiGroups:
   - billing.miloapis.com
   resources:
-  - billingaccounts/status
   - billingentitlements/status
-  - invoicerequests/status
-  - invoices/status
-  - offers/status
   verbs:
   - get
   - patch
   - update
-- apiGroups:
-  - billing.miloapis.com
-  resources:
-  - invoicerequests
-  - paymentmethods
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - billing.miloapis.com
-  resources:
-  - invoices
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - stripe.billing.miloapis.com
-  resources:
-  - stripecustomers
-  - stripepaymentmethods
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - stripe.billing.miloapis.com
-  resources:
-  - stripeinvoices
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch

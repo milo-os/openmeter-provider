@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	om "github.com/openmeterio/openmeter/api/client/go"
 
@@ -731,4 +733,45 @@ func TestMeterValueProperty(t *testing.T) {
 		t.Errorf("MeterValueProperty(UniqueCount) = %q, want %q (distinct resources, not distinct quantities)",
 			got, ValuePropertyResourceUID)
 	}
+}
+
+// fakeUsage is one metered amount, for serveMeterQuery.
+type fakeUsage struct {
+	slug       string
+	customerID string
+	at         time.Time
+	value      float64
+}
+
+// serveMeterQuery sums the seeded usage of the meter in the query's range,
+// per customer when it filters by customers. Group-by filters are ignored.
+func (f *fakeServer) serveMeterQuery(w http.ResponseWriter, r *http.Request) {
+	slug := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/meters/"), "/query")
+	var body om.MeterQueryRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.From == nil || body.To == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if _, ok := f.meters[slug]; !ok {
+		writeMeterNotFound(w, slug)
+		return
+	}
+	f.meterQueries++
+	totals := map[string]float64{}
+	for _, u := range f.usage {
+		if u.slug != slug || u.at.Before(*body.From) || !u.at.Before(*body.To) {
+			continue
+		}
+		if body.FilterCustomerId != nil && !slices.Contains(*body.FilterCustomerId, u.customerID) {
+			continue
+		}
+		totals[u.customerID] += u.value
+	}
+	var rows []om.MeterQueryRow
+	for id, v := range totals {
+		id := id
+		rows = append(rows, om.MeterQueryRow{CustomerId: &id, Value: v, WindowStart: *body.From, WindowEnd: *body.To})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(om.MeterQueryResult{Data: rows})
 }

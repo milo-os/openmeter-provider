@@ -2,7 +2,7 @@ apiVersion: apiserver.config.miloapis.com/v1alpha1
 kind: OpenMeterProviderOperator
 metricsServer:
   bindAddress: ":8443"
-# openMeter configures the meter-definition controller. Point serverUrl at the
+# openMeter configures the controllers and the usage API server. Point serverUrl at the
 # in-cluster OpenMeter API service. The dev install runs with authentication
 # disabled, so apiSecret is empty; in production, source the token from a
 # Secret (e.g. external-secrets) and never commit it here.
@@ -12,11 +12,3 @@ openMeter:
 # kubeconfigPath points at the Milo control plane API server.
 # Leave empty to use in-cluster config (default when deployed alongside the API server).
 # kubeconfigPath: /etc/milo/kubeconfig
-# invoiceWriter moves accounts' invoices off OpenMeter's Stripe app and onto
-# stripe-provider's invoice writer (see docs/invoice-writer.md). Unset, every
-# account stays on the default billing profile's apps.
-# invoiceWriter:
-#   # Unset: every account.
-#   accountSelector:
-#     matchLabels:
-#       billing.miloapis.com/invoice-writer: "true"

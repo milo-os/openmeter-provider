@@ -2,8 +2,12 @@ apiVersion: billing.miloapis.com/v1alpha1
 kind: BillingEntitlement
 metadata:
   name: e2e-be-entitlement
+  # The finalizer the provider put on entitlements while it kept a
+  # subscription for each. It's taken off.
+  finalizers:
+    - openmeter.miloapis.com/subscription
 spec:
   billingAccountRef:
     name: e2e-be-account
   offerRef:
-    name: e2e-be-offer-a
+    name: e2e-be-offer

@@ -330,8 +330,7 @@ spec:
       description: |
         Delete the test resources so a re-run of this suite starts from a
         clean slate, and confirm the BillingAccount's OpenMeter-side cleanup
-        (customer + billing-profile override + BillingProfile) ran, the same
-        way the billingaccount e2e suite does.
+        (the customer) ran, the same way the billingaccount e2e suite does.
       try:
         - delete:
             ref:

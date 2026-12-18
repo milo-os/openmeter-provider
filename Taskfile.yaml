@@ -1,10 +1,5 @@
 version: '3'
 
-# Loads STRIPE_TEST_API_KEY (see .env.example) into the environment of every
-# task's cmds, if a .env file is present. .env is gitignored — never commit
-# real secrets there. Test-mode (sandbox) Stripe key only — never a live key.
-dotenv: ['.env']
-
 vars:
   TOOL_DIR: "{{.USER_WORKING_DIR}}/bin"
   IMAGE_NAME: "ghcr.io/milo-os/openmeter-provider"
@@ -22,10 +17,9 @@ vars:
   # openmeter-provider reconciles billing's MeterDefinition kind, so its CRD
   # must be present in the cluster for the controller to start its watch.
   BILLING_REPO_REF: "fe8b96f6bcd42036b10276b30cd63500304e63ff"
-  # stripe-provider release to pull the StripePaymentMethod and
-  # StripeCustomer CRDs from. BillingAccountReconciler watches both kinds
-  # (see stripe_customer.go); without them in the cluster, the controller
-  # manager fails to start its watches ("no matches for kind ...").
+  # stripe-provider release to pull the StripeCustomer CRD from. The usage
+  # API server keeps StripeCustomers in its cache for the billing account
+  # ledger; without the CRD in the cluster it never becomes ready.
   # StripeCustomer arrived in v0.1.14. Keep this on the release go.mod's
   # replace directive pins, and bump the two together.
   STRIPE_PROVIDER_REPO_REF: "v0.1.14"
@@ -343,9 +337,8 @@ tasks:
         task test-infra:kubectl -- apply \
           -k "https://github.com/milo-os/stripe-provider//config/base/crd?ref={{.STRIPE_PROVIDER_REPO_REF}}"
 
-        # BillingAccountReconciler's watches need these ones specifically.
+        # The usage API server's cache needs this one.
         task test-infra:kubectl -- wait --for=condition=established \
-          crd/stripepaymentmethods.stripe.billing.miloapis.com \
           crd/stripecustomers.stripe.billing.miloapis.com --timeout=120s
 
         echo "stripe-provider CRDs installed."
@@ -357,148 +350,8 @@ tasks:
 
         echo "Milo Project CRD installed."
 
-  dev:install-stripe-app:
-    desc: Install a Stripe TEST-MODE (sandbox) app on the dev OpenMeter instance from STRIPE_TEST_API_KEY (.env) and make it the org's default BillingProfile — see .env.example. Skips gracefully if unset; idempotent.
-    silent: true
-    cmds:
-      - |
-        set -eu
-
-        if [ -z "${STRIPE_TEST_API_KEY:-}" ]; then
-          echo "⚠️  STRIPE_TEST_API_KEY not set (see .env.example) — skipping Stripe app install."
-          echo "   The controller manager will not start: it requires the Stripe key"
-          echo "   (Secret openmeter-stripe-credentials) to link Invoices to Stripe."
-          exit 0
-        fi
-
-        # The same key for the controller manager, which reads the links to
-        # the Stripe invoices from it (Invoice.status.documentUri). Same
-        # Secret name and key as the bootstrap's in infra.
-        task test-infra:kubectl -- create secret generic openmeter-stripe-credentials -n openmeter-system \
-          --from-literal=apiKey="${STRIPE_TEST_API_KEY}" --dry-run=client -o yaml |
-          task test-infra:kubectl -- apply -f - >/dev/null
-        echo "✅ Secret openmeter-stripe-credentials set from STRIPE_TEST_API_KEY."
-
-        PF_PORT=18898
-        task test-infra:kubectl -- port-forward -n openmeter-system svc/openmeter-api "${PF_PORT}:80" >/tmp/openmeter-install-stripe-pf.log 2>&1 &
-        PF_PID=$!
-        trap 'kill "$PF_PID" >/dev/null 2>&1 || true' EXIT
-        # Give the port-forward a moment to establish before the first request.
-        sleep 3
-
-        base="http://127.0.0.1:${PF_PORT}/api/v1"
-
-        # --------------------------------------------------------------
-        # Delete the Stripe webhook endpoints left behind by earlier
-        # clusters.
-        #
-        # Installing the Stripe app makes OpenMeter create a webhook
-        # endpoint in the Stripe account (tagged metadata.om_app_id), and
-        # nothing deletes it when the cluster goes away. Every kind/CI
-        # cluster adds one, and Stripe allows at most 16 per test account:
-        # after that every install fails with "You have reached the maximum
-        # of 16 test webhook endpoints" (confirmed in CI). Dev/CI endpoints
-        # point at https://example.com (apps.baseURL is unset here) and a
-        # local cluster can't receive Stripe webhooks anyway, so the ones
-        # whose app does not exist in this OpenMeter are useless. Only
-        # those are deleted: endpoints of a real deployment (any other URL)
-        # and of this cluster's own app are left alone.
-        # --------------------------------------------------------------
-        current_app_ids="$(command curl -s "${base}/apps" | jq -c '[.items[]?.id]')"
-        stale_endpoint_ids="$(command curl -s -u "${STRIPE_TEST_API_KEY}:" \
-          "https://api.stripe.com/v1/webhook_endpoints?limit=100" \
-          | jq -r --argjson current "$current_app_ids" '.data[]?
-              | select((.metadata.om_app_id // "") != ""
-                  and (.url | startswith("https://example.com/"))
-                  and ((.metadata.om_app_id as $id | $current | index($id)) == null))
-              | .id')"
-        for endpoint_id in $stale_endpoint_ids; do
-          if command curl -s -f -o /dev/null -X DELETE -u "${STRIPE_TEST_API_KEY}:" \
-            "https://api.stripe.com/v1/webhook_endpoints/${endpoint_id}"; then
-            echo "🧹 Deleted stale Stripe webhook endpoint ${endpoint_id} (left by an earlier cluster)."
-          else
-            echo "⚠️  Could not delete stale Stripe webhook endpoint ${endpoint_id}."
-          fi
-        done
-
-        stripe_app_id="$(command curl -s "${base}/apps" | jq -r '.items[]? | select(.type=="stripe") | .id' | head -1)"
-
-        if [ -n "$stripe_app_id" ]; then
-          echo "✅ A Stripe app is already installed (id=${stripe_app_id})."
-        else
-          echo "Installing a Stripe app from STRIPE_TEST_API_KEY (test-mode/sandbox key expected, sk_test_...)..."
-          resp="$(command curl -s -X POST -H "Content-Type: application/json" \
-            -d "{\"apiKey\": \"${STRIPE_TEST_API_KEY}\", \"name\": \"stripe\"}" \
-            "${base}/marketplace/listings/stripe/install/apikey")"
-          # OpenMeter's own response already masks the key (maskedAPIKey), so
-          # it's safe to print in full.
-          echo "$resp"
-          stripe_app_id="$(echo "$resp" | jq -r '.app.id // empty')"
-          if [ -z "$stripe_app_id" ]; then
-            echo "❌ Stripe app install failed — see response above."
-            exit 1
-          fi
-          echo "✅ Stripe app installed (id=${stripe_app_id})."
-        fi
-
-        # --------------------------------------------------------------
-        # Make the Stripe app the org's default BillingProfile.
-        #
-        # Installing the app alone does NOT wire it into anything —
-        # confirmed live: the install response's defaultForCapabilityTypes
-        # came back empty. This OpenMeter version has no "set default app"
-        # endpoint, and Apps can only be set at BillingProfile *creation*,
-        # never updated afterward (PUT has no apps field; also confirmed
-        # the server rejects mixed apps across invoicing/payment/tax with
-        # "all apps must be the same" — it's all-Stripe or nothing, no
-        # per-capability mixing). So EnsureBillingProfile's clone-from-
-        # default (see billingprofile.go's createBillingProfile) would
-        # otherwise keep inheriting the Sandbox app forever, and every
-        # BillingAccount's Stripe app-data sync would keep 412ing with
-        # "no stripe app found in billing profile" — this is exactly what
-        # happened the first time this was set up manually, hence this
-        # step now being part of cluster bootstrap instead of a one-off.
-        #
-        # The only way to actually switch is to create a brand-new default
-        # profile pointing all three app slots at Stripe — OpenMeter then
-        # auto-un-defaults whatever was default before (only one profile
-        # can be default at a time), which is the one part of this that
-        # genuinely does happen automatically.
-        # --------------------------------------------------------------
-        default_payment_app_id="$(command curl -s "${base}/billing/profiles?expand=apps" \
-          | jq -r '.items[]? | select(.default==true) | .apps.payment.id // empty')"
-
-        if [ "$default_payment_app_id" = "$stripe_app_id" ]; then
-          echo "✅ Default BillingProfile's payment app is already Stripe — nothing to do."
-          exit 0
-        fi
-
-        echo "Creating a new default BillingProfile pointing invoicing/payment/tax at the Stripe app..."
-        profile_body="$(jq -n --arg appId "$stripe_app_id" '{
-          name: "openmeter-stripe",
-          description: "Default profile: Stripe for invoicing/payment/tax",
-          default: true,
-          supplier: {name: "OpenMeter", addresses: [{country: "US"}]},
-          apps: {invoicing: $appId, payment: $appId, tax: $appId},
-          workflow: {
-            collection: {alignment: {type: "subscription"}, interval: "PT1H"},
-            invoicing: {autoAdvance: true, draftPeriod: "P0D", dueAfter: "P30D", progressiveBilling: true, subscriptionEndProrationMode: "bill_actual_period"},
-            payment: {collectionMethod: "charge_automatically"},
-            tax: {enabled: true, enforced: false}
-          }
-        }')"
-
-        resp="$(command curl -s -X POST -H "Content-Type: application/json" -d "$profile_body" "${base}/billing/profiles")"
-        if echo "$resp" | jq -e '.id' >/dev/null 2>&1; then
-          echo "✅ New default BillingProfile created (Stripe-backed): $(echo "$resp" | jq -r '.id')"
-        else
-          echo "❌ Failed to create the Stripe-backed default BillingProfile:"
-          echo "$resp"
-          exit 1
-        fi
-
   dev:install-dependencies:
-    desc: Install all infrastructure dependencies (OpenMeter + billing CRDs + Stripe app)
+    desc: Install all infrastructure dependencies (OpenMeter + billing CRDs)
     silent: true
     deps:
       - dev:install-external-crds
@@ -535,11 +388,6 @@ tasks:
 
         echo "✅ OpenMeter installed"
         echo ""
-
-        # ============================================================
-        # Install a Stripe test-mode app (skips gracefully if STRIPE_TEST_API_KEY unset)
-        # ============================================================
-        task dev:install-stripe-app
 
         # ============================================================
         # Summary
@@ -609,17 +457,6 @@ tasks:
           "${base}/customers" \
           '.items[]? | "\(.id)\tkey=\(.key // "-")\t\(.name)"'
 
-        show "Billing profiles" \
-          "${base}/billing/profiles" \
-          '.items[]? | "\(.id)\t\(.name)\tdefault=\(.default)"'
-
-        show "Billing profile customer overrides" \
-          "${base}/billing/customers" \
-          '.items[]? | "\(.customerId)\t-> profile \(.billingProfileId)"'
-
-        show "Invoices" \
-          "${base}/billing/invoices" \
-          '.items[]? | "\(.id)\tcustomer=\(.customer.key // .customer.id // "-")\t\(.status)"'
 
   dev:redeploy:
     desc: Quick rebuild and redeploy for dev environment

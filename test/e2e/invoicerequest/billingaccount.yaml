@@ -1,8 +1,0 @@
-apiVersion: billing.miloapis.com/v1alpha1
-kind: BillingAccount
-metadata:
-  name: e2e-ir-account
-spec:
-  currencyCode: USD
-  contactInfo:
-    email: invoice-request@example.com

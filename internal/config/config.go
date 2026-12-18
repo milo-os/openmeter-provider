@@ -40,8 +40,7 @@ type OpenMeterProviderOperator struct {
 	KubeconfigPath string `json:"kubeconfigPath,omitempty"`
 
 	// OpenMeter configures the OpenMeter metering backend the controller
-	// reconciles against. When unset, the meter-definition controller is not
-	// registered.
+	// reconciles against. When unset, the controllers are not registered.
 	OpenMeter *OpenMeterConfig `json:"openMeter,omitempty"`
 
 	// SubmissionBatchSize is the number of events to pull from NATS and
@@ -67,46 +66,12 @@ type OpenMeterProviderOperator struct {
 	// consumer. Only read by the submission-consumer binary.
 	Nats NATSConfig `json:"nats"`
 
-	// InvoiceWriter moves billing accounts' invoices off OpenMeter's own
-	// Stripe app and onto stripe-provider's invoice writer. When set, the
-	// provider installs OpenMeter's Custom Invoicing app, gives each chosen
-	// account a billing profile on it, and writes each of their OpenMeter
-	// invoices to Stripe as a StripeInvoice. Unset, every account stays on
-	// the default profile's apps. Needs openMeter and stripe-provider.
-	InvoiceWriter *InvoiceWriterConfig `json:"invoiceWriter,omitempty"`
-}
-
-// +k8s:deepcopy-gen=true
-
-// InvoiceWriterConfig chooses the accounts on the invoice writer.
-type InvoiceWriterConfig struct {
-	// AccountSelector picks the BillingAccounts whose invoices the writer
-	// writes, by label. Unset, it's every account. An account that stops
-	// matching goes back to the default profile's apps for invoices cut
-	// from then on.
-	AccountSelector *metav1.LabelSelector `json:"accountSelector,omitempty"`
-
-	// AppName is the name of the Custom Invoicing app the provider installs
-	// in OpenMeter, and finds it by. Defaults to "Datum invoice writer".
-	AppName string `json:"appName,omitempty"`
-
-	// CustomChargePricing isn't used any more: it priced charges staff added
-	// without a catalog item, and charges have been removed. It's still
-	// accepted, so a configuration that sets it keeps loading.
+	// InvoiceWriter isn't used any more: it had OpenMeter's invoices written
+	// to Stripe, and OpenMeter no longer invoices. It's still accepted, so a
+	// configuration that sets it keeps loading.
 	//
 	// Deprecated: remove it from the configuration.
-	CustomChargePricing string `json:"customChargePricing,omitempty"`
-}
-
-// DefaultInvoiceWriterAppName is InvoiceWriterConfig.AppName's default.
-const DefaultInvoiceWriterAppName = "Datum invoice writer"
-
-// App is the Custom Invoicing app's name.
-func (c *InvoiceWriterConfig) App() string {
-	if c.AppName == "" {
-		return DefaultInvoiceWriterAppName
-	}
-	return c.AppName
+	InvoiceWriter *runtime.RawExtension `json:"invoiceWriter,omitempty"`
 }
 
 // OpenMeterConfig configures the connection to the OpenMeter API.
@@ -122,30 +87,12 @@ type OpenMeterConfig struct {
 	// external-secrets) should always be set.
 	APISecret string `json:"apiSecret,omitempty"`
 
-	// NewAccounts is who invoices an account that has never had an OpenMeter
-	// subscription: OpenMeter, the default, which subscribes it to its
-	// Offer's plan, or Billing, which builds its invoices itself, so
-	// OpenMeter only meters its usage. An account that has had one, even
-	// if it's ended, stays OpenMeter's until billing switches it. Set Billing only where billing's
-	// invoiceRun is On, or new accounts aren't invoiced at all.
-	NewAccounts AccountInvoicer `json:"newAccounts,omitempty"`
-}
-
-// AccountInvoicer is who invoices an account. See OpenMeterConfig.NewAccounts.
-type AccountInvoicer string
-
-const (
-	AccountInvoicerOpenMeter AccountInvoicer = "OpenMeter"
-	AccountInvoicerBilling   AccountInvoicer = "Billing"
-)
-
-// Validate refuses a value that isn't one of the two.
-func (a AccountInvoicer) Validate() error {
-	switch a {
-	case "", AccountInvoicerOpenMeter, AccountInvoicerBilling:
-		return nil
-	}
-	return fmt.Errorf("openMeter.newAccounts must be %s or %s, not %q", AccountInvoicerOpenMeter, AccountInvoicerBilling, a)
+	// NewAccounts isn't used any more: billing invoices every account, and
+	// OpenMeter only meters usage. It's still accepted, so a configuration
+	// that sets it keeps loading.
+	//
+	// Deprecated: remove it from the configuration.
+	NewAccounts string `json:"newAccounts,omitempty"`
 }
 
 // RestConfig returns the *rest.Config used to connect to the Milo control plane.
