@@ -58,9 +58,9 @@ func IsEventRejected(err error) bool {
 // drops duplicates that land in the same sink flush (a ~2s / 500-message
 // window, openmeter/sink dedupeSinkMessages). Our OpenMeter HelmRelease
 // (config/dependencies/openmeter/helmrelease.yaml) enables the redis sink
-// dedupe with a window longer than billing's 30-day replay window, which is
-// what makes forwarding the billing pipeline's stable ULID ids unmodified
-// safe against JetStream redeliveries and operator replays.
+// dedupe, with the window's rule next to its `expiration`. That dedupe
+// makes forwarding the billing pipeline's stable ULID ids unmodified safe
+// against JetStream redeliveries and operator replays within the window.
 //
 // Error classification on top of classify: a 400/422 that is not a
 // content-type complaint wraps ErrEventRejected, a 413 wraps

@@ -24,10 +24,10 @@
 //     event.Event the OpenMeter SDK's request body uses), so validated
 //     events are forwarded as received.
 //   - No derived idempotency key. The billing pipeline's CloudEvent id is a
-//     stable, pre-generated ULID (see billing/emission/cloudevents.go), and
+//     stable, pre-generated ULID (see billing/emission/cloudevents.go).
 //     OpenMeter's sink-worker deduplicates by (namespace, source, id) — but
 //     ONLY because our OpenMeter install enables `sink.dedupe` with a redis
-//     driver and a window longer than billing's 30-day replay window
+//     driver. Its HelmRelease states the window's rule next to `expiration`
 //     (config/dependencies/openmeter/helmrelease.yaml). OpenMeter's default
 //     only drops duplicates within a single ~2s sink flush; an OpenMeter
 //     deployed without that setting double-bills every redelivery.
