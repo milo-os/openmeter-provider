@@ -94,12 +94,14 @@ spec:
             # same master service the chart wires Svix to.
             address: openmeter-redis-master:6379
             database: 0
-            # Must outlive billing's replay window: the pipeline accepts and
-            # replays events up to 30 days old (billing
-            # docs/enhancements/usage-pipeline.md), and JetStream retention
-            # is at least that long. 768h (32d) is OpenMeter's own
-            # recommended value (config.example.yaml).
-            expiration: 768h
+            # In production, the window >= the billing-usage stream's
+            # maxAge + Kafka's retention, with margin. There, the stream
+            # keeps 72h, and Kafka keeps about 12h at today's event rate (a
+            # byte limit). The longest proven path is a stream redelivery,
+            # then a wait in OpenMeter's Kafka topic. So on each proven path,
+            # a repeat reaches the sink at most 84h after the first write.
+            # 168h covers that 84h gap twice.
+            expiration: 168h
     # Primary metadata/store database for OpenMeter and its sub-processes.
     postgresql:
       enabled: true
